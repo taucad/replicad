@@ -279,6 +279,8 @@
     - symbol: ReplicadMeshExtractor
     - symbol: ReplicadEdgeMeshData
     - symbol: ReplicadEdgeMeshExtractor
+    - symbol: ReplicadFaceTableData
+    - symbol: ReplicadFaceTableExtractor
 
   buildFlags:
     - -fwasm-exceptions
@@ -304,5 +306,6 @@
     - wrappers/shape-caster.cpp
     - wrappers/mesh-extractor.cpp
     - wrappers/edge-mesh-extractor.cpp
+    - wrappers/face-table-extractor.cpp
     - wrappers/brep-io.cpp
     - wrappers/geom2d-io.cpp

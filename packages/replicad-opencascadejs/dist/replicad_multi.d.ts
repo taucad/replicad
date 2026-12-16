@@ -32689,6 +32689,24 @@ declare class ReplicadEdgeMeshExtractor {
   [Symbol.dispose](): void;
 }
 
+declare class ReplicadFaceTableData {
+  constructor();
+  constructor(other: ReplicadFaceTableData);
+  getBytesPtr(): number;
+  getBytesSize(): number;
+  /** Releases the C++ object. The caller must ensure no further access. */
+  delete(): void;
+  [Symbol.dispose](): void;
+}
+
+declare class ReplicadFaceTableExtractor {
+  constructor();
+  static extract(shape: TopoDS_Shape, linearTolerance: number, angularTolerance: number, partIndex: number): ReplicadFaceTableData;
+  /** Releases the C++ object. The caller must ensure no further access. */
+  delete(): void;
+  [Symbol.dispose](): void;
+}
+
 declare class ReplicadMeshData {
   constructor();
   constructor(other: ReplicadMeshData);
@@ -33777,6 +33795,8 @@ export type { Quantity_Color };
 export type { Quantity_ColorRGBA };
 export type { ReplicadEdgeMeshData };
 export type { ReplicadEdgeMeshExtractor };
+export type { ReplicadFaceTableData };
+export type { ReplicadFaceTableExtractor };
 export type { ReplicadMeshData };
 export type { ReplicadMeshExtractor };
 export type { ReplicadShapeCaster };
@@ -34243,6 +34263,8 @@ export type OpenCascadeInstance = {
   GeomToolsWrapper: typeof GeomToolsWrapper;
   ReplicadEdgeMeshData: typeof ReplicadEdgeMeshData;
   ReplicadEdgeMeshExtractor: typeof ReplicadEdgeMeshExtractor;
+  ReplicadFaceTableData: typeof ReplicadFaceTableData;
+  ReplicadFaceTableExtractor: typeof ReplicadFaceTableExtractor;
   ReplicadMeshData: typeof ReplicadMeshData;
   ReplicadMeshExtractor: typeof ReplicadMeshExtractor;
   ReplicadShapeCaster: typeof ReplicadShapeCaster;
