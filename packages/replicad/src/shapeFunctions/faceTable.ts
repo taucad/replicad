@@ -1,0 +1,519 @@
+import { getOC } from "../oclib.js";
+import { unwrapShape, type ShapeInput } from "./shapeInput.js";
+
+/**
+ * BRep face tables: a shape's exact surfaces, trims, edges and face hierarchy
+ * as one binary buffer, for renderers that draw BRep faces without a mesh.
+ *
+ * The native extractor (`ReplicadFaceTableExtractor`, in
+ * `replicad-opencascadejs`) writes every per-part section in one call. This
+ * module copies it out of the WASM heap and assembles the `TFT0` table: a
+ * 16-byte prefix, a JSON header and the sections. The layout is the face table
+ * of Tau's BRep field-rendering blueprint (Appendix A as amended by its S2 and
+ * S6 spikes).
+ *
+ * Builds of `replicad-opencascadejs` without the extractor still load: check
+ * {@link hasFaceTableExtractor} before calling {@link extractFaceTablePart}.
+ */
+
+export interface FaceTableOptions {
+  /** Linear deflection of the edge polylines, in mm. */
+  tolerance?: number;
+  /** Angular deflection of the edge polylines, in radians. */
+  angularTolerance?: number;
+  /** Written into each face record as its colour (palette) index. */
+  partIndex?: number;
+}
+
+/** Per-part sections of a face table, in table order. */
+export const FACE_TABLE_PART_SECTIONS = [
+  "faces",
+  "surfaces",
+  "loops",
+  "edges",
+  "nodes",
+  "faceRefs",
+  "faceBoxes",
+] as const;
+
+export type FaceTablePartSection = (typeof FACE_TABLE_PART_SECTIONS)[number];
+
+export interface FaceTablePart {
+  /** Section bytes (little-endian 32-bit words), copied out of the heap. */
+  sections: Record<FaceTablePartSection, Uint8Array>;
+  /** Replicad shape hash per face ordinal: the mesh's `faceGroups[].faceId`. */
+  faceIds: Int32Array;
+  /** Replicad shape hash per edge ordinal: the mesh's `edgeGroups[].edgeId`. */
+  edgeIds: Int32Array;
+  faceCount: number;
+  edgeCount: number;
+  nodeCount: number;
+  /** Bounds of the part (min xyz, max xyz), from the hierarchy root. */
+  bounds: [number, number, number, number, number, number];
+  /** Largest trim-curve approximation error, in parameter units. */
+  maxTrimError: number;
+  /** Largest error of a fitted (non-exact) surface record, in mm. */
+  maxSurfaceFitError: number;
+  stats: {
+    bezierPatches: number;
+    approximatedCurves: number;
+    fittedSurfaces: number;
+    skippedInternalEdges: number;
+    skippedSlitEdges: number;
+    skippedWires: number;
+    unorderedLoops: number;
+  };
+  /** One line per face or edge the extractor could not write exactly. */
+  diagnostics: string[];
+}
+
+interface NativeFaceTableData {
+  getBytesPtr(): number;
+  getBytesSize(): number;
+  delete(): void;
+}
+
+interface NativeFaceTableExtractor {
+  extract(
+    shape: unknown,
+    linearTolerance: number,
+    angularTolerance: number,
+    partIndex: number
+  ): NativeFaceTableData;
+}
+
+const nativeExtractor = (): NativeFaceTableExtractor | undefined =>
+  (
+    getOC() as unknown as {
+      ReplicadFaceTableExtractor?: NativeFaceTableExtractor;
+    }
+  ).ReplicadFaceTableExtractor;
+
+/**
+ * Whether the loaded OpenCascade build has the native face-table extractor.
+ *
+ * @category Shape Export
+ */
+export function hasFaceTableExtractor(): boolean {
+  return typeof nativeExtractor()?.extract === "function";
+}
+
+const NATIVE_MAGIC = 0x314e4654; // 'TFN1'
+const NATIVE_HEADER_BYTES = 256;
+const NATIVE_MAX_SECTIONS = 10; // the directory runs from byte 16 to the counts at byte 96
+const FACE_RECORD_BYTES = 16 * 4;
+const FACE_BOX_BYTES = 6 * 4;
+/** Word of a face record that holds its palette (colour) index. */
+const FACE_PALETTE_WORD = 6;
+
+/** Decodes the native extractor's buffer (header described in face-table-extractor.cpp). */
+export function decodeNativeFaceTablePart(bytes: Uint8Array): FaceTablePart {
+  if (bytes.byteLength < NATIVE_HEADER_BYTES)
+    throw new Error("Truncated native face-table part buffer");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0, true) !== NATIVE_MAGIC)
+    throw new Error("Not a native face-table part buffer");
+  if (view.getUint32(4, true) !== 1)
+    throw new Error("Unsupported native face-table part version");
+  const sectionCount = view.getUint32(12, true);
+  if (sectionCount > NATIVE_MAX_SECTIONS)
+    throw new Error("Native face-table part declares too many sections");
+  // Every section is checked against the buffer before it is read, and copied
+  // into a fresh array so it neither aliases the input (a Node Buffer's slice is
+  // a view) nor sits at an offset an Int32Array view cannot start at.
+  const section = (index: number): Uint8Array => {
+    if (index >= sectionCount) return new Uint8Array(0);
+    const offset = view.getUint32(16 + index * 8, true);
+    const length = view.getUint32(20 + index * 8, true);
+    if (offset % 4 !== 0 || length % 4 !== 0)
+      throw new Error(`Native face-table section ${index} is not 4-byte aligned`);
+    if (offset + length > bytes.byteLength)
+      throw new Error(`Native face-table section ${index} runs past the buffer`);
+    const copy = new Uint8Array(length);
+    copy.set(bytes.subarray(offset, offset + length));
+    return copy;
+  };
+  const real = (index: number): number =>
+    view.getFloat64(128 + index * 8, true);
+
+  const sections = {} as Record<FaceTablePartSection, Uint8Array>;
+  FACE_TABLE_PART_SECTIONS.forEach((name, index) => {
+    sections[name] = section(index);
+  });
+  const ids = (bytesOfIds: Uint8Array): Int32Array =>
+    new Int32Array(
+      bytesOfIds.buffer,
+      bytesOfIds.byteOffset,
+      bytesOfIds.byteLength / 4
+    );
+  const diagnostics = new TextDecoder()
+    .decode(section(9))
+    .replace(/\0+$/, "")
+    .split("\n")
+    .filter((line) => line.length > 0);
+
+  const faceCount = view.getUint32(96, true);
+  if (sections.faces.byteLength !== faceCount * FACE_RECORD_BYTES)
+    throw new Error("Native face-table faces section does not match its face count");
+  if (sections.faceBoxes.byteLength !== faceCount * FACE_BOX_BYTES)
+    throw new Error("Native face-table face boxes do not match its face count");
+
+  return {
+    sections,
+    faceIds: ids(section(7)),
+    edgeIds: ids(section(8)),
+    faceCount,
+    edgeCount: view.getUint32(100, true),
+    nodeCount: view.getUint32(104, true),
+    bounds: [real(0), real(1), real(2), real(3), real(4), real(5)],
+    maxTrimError: real(6),
+    maxSurfaceFitError: real(7),
+    stats: {
+      bezierPatches: view.getUint32(108, true),
+      approximatedCurves: view.getUint32(112, true),
+      fittedSurfaces: view.getUint32(116, true),
+      skippedInternalEdges: real(8),
+      skippedSlitEdges: real(9),
+      skippedWires: real(10),
+      unorderedLoops: real(11),
+    },
+    diagnostics,
+  };
+}
+
+/**
+ * Extracts one part of a face table from a shape, in one WASM call.
+ *
+ * Face and edge ordinals follow the native mesh extractors, so
+ * `faceIds[i]` is `mesh(shape).faceGroups[i].faceId` and `edgeIds[i]` is
+ * `meshEdges(shape).edgeGroups[i].edgeId` when every face meshes.
+ *
+ * @category Shape Export
+ */
+export function extractFaceTablePart(
+  shapeInput: ShapeInput,
+  { tolerance = 1e-3, angularTolerance = 0.1, partIndex = 0 }: FaceTableOptions = {}
+): FaceTablePart {
+  const extractor = nativeExtractor();
+  if (!extractor)
+    throw new Error(
+      "This replicad-opencascadejs build has no ReplicadFaceTableExtractor"
+    );
+  const oc = getOC();
+  const raw = extractor.extract(
+    unwrapShape(shapeInput),
+    tolerance,
+    angularTolerance,
+    partIndex
+  );
+  try {
+    // Fresh view after extract(), which may have grown the memory. A copy, so
+    // a later memory.grow() cannot detach it.
+    const start = raw.getBytesPtr() >>> 0;
+    const bytes = new Uint8Array(oc.wasmMemory.buffer).slice(
+      start,
+      start + raw.getBytesSize()
+    );
+    return decodeNativeFaceTablePart(bytes);
+  } finally {
+    raw.delete();
+  }
+}
+
+export interface FaceTableInputPart {
+  name: string;
+  /** Linear RGB of the part's palette entry. */
+  colour?: [number, number, number];
+  /** Roughness and metallic of the palette entry (defaults 0.5 and 0). */
+  roughness?: number;
+  metallic?: number;
+  table: FaceTablePart;
+}
+
+export interface FaceTableInput {
+  /** Free-form build description, stored in the header. */
+  build?: Record<string, unknown>;
+  /** Largest conversion error to declare; defaults to the parts' largest. */
+  tolerance?: number;
+  parts: FaceTableInputPart[];
+}
+
+/** Face table constants of the binary layout. */
+export const FACE_TABLE_LAYOUT = {
+  faceWords: 16,
+  nodeWords: 8,
+  kinds: {
+    plane: 0,
+    cylinder: 1,
+    cone: 2,
+    sphere: 3,
+    torus: 4,
+    extrusion: 5,
+    revolution: 6,
+    bezierSet: 7,
+  },
+  curves: { line: 0, arc: 1, bezier: 2 },
+  faceFlags: { reversed: 1, closedU: 2, closedV: 4, untrimmed: 8 },
+} as const;
+
+const TABLE_MAGIC = 0x30544654; // 'TFT0'
+
+type Box = [number, number, number, number, number, number];
+interface HierarchyNode {
+  min: number[];
+  max: number[];
+  skip: number;
+  first: number;
+  count: number;
+}
+
+// Median-split hierarchy, flattened depth-first with skip links (the same
+// construction the native extractor uses for faces).
+const buildHierarchy = (
+  bounds: Box[],
+  leafSize: number
+): { nodes: HierarchyNode[]; refs: number[] } => {
+  const refs = bounds.map((_, index) => index);
+  const nodes: HierarchyNode[] = [];
+  const build = (lo: number, hi: number): void => {
+    const index = nodes.length;
+    const min = [Infinity, Infinity, Infinity];
+    const max = [-Infinity, -Infinity, -Infinity];
+    for (let i = lo; i < hi; i += 1) {
+      const box = bounds[refs[i]];
+      for (let k = 0; k < 3; k += 1) {
+        min[k] = Math.min(min[k], box[k]);
+        max[k] = Math.max(max[k], box[k + 3]);
+      }
+    }
+    const node: HierarchyNode = { min, max, skip: 0, first: 0, count: 0 };
+    nodes.push(node);
+    if (hi - lo <= leafSize) {
+      node.first = lo;
+      node.count = hi - lo;
+      node.skip = index + 1;
+      return;
+    }
+    const extent = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+    const axis =
+      extent[0] >= extent[1] && extent[0] >= extent[2]
+        ? 0
+        : extent[1] >= extent[2]
+          ? 1
+          : 2;
+    const centre = (r: number): number => bounds[r][axis] + bounds[r][axis + 3];
+    const slice = refs.slice(lo, hi).sort((p, q) => centre(p) - centre(q));
+    for (let i = lo; i < hi; i += 1) refs[i] = slice[i - lo];
+    const mid = (lo + hi) >> 1;
+    build(lo, mid);
+    build(mid, hi);
+    node.skip = nodes.length;
+  };
+  if (bounds.length > 0) build(0, bounds.length);
+  return { nodes, refs };
+};
+
+const f32 = new Float32Array(1);
+const f32Bits = new Uint32Array(f32.buffer);
+const floatWord = (value: number): number => {
+  f32[0] = value;
+  return f32Bits[0];
+};
+
+const nodeWords = (nodes: HierarchyNode[]): number[] => {
+  const words: number[] = [];
+  for (const node of nodes) {
+    words.push(
+      floatWord(node.min[0]),
+      floatWord(node.min[1]),
+      floatWord(node.min[2]),
+      node.skip >>> 0,
+      floatWord(node.max[0]),
+      floatWord(node.max[1]),
+      floatWord(node.max[2]),
+      node.count > 0 ? ((node.count << 24) | node.first) >>> 0 : 0
+    );
+  }
+  return words;
+};
+
+// Each face selects the palette entry of the part it is assembled as, whatever
+// index it was extracted with. The input part is left unchanged.
+const withPaletteIndex = (faces: Uint8Array, partIndex: number): Uint8Array => {
+  const copy = new Uint8Array(faces);
+  const view = new DataView(copy.buffer);
+  for (let offset = 0; offset < copy.byteLength; offset += FACE_RECORD_BYTES)
+    view.setUint32(offset + FACE_PALETTE_WORD * 4, partIndex, true);
+  return copy;
+};
+
+const wordBytes = (words: number[]): Uint8Array => {
+  const bytes = new Uint8Array(words.length * 4);
+  const view = new DataView(bytes.buffer);
+  words.forEach((word, index) => view.setUint32(index * 4, word, true));
+  return bytes;
+};
+
+/**
+ * Assembles a `TFT0` face table from extracted parts: the prefix, the JSON
+ * header, every part's sections, then the instance hierarchy (one identity
+ * instance per part) and the palette.
+ *
+ * @category Shape Export
+ */
+export function encodeFaceTable({
+  build = {},
+  tolerance,
+  parts,
+}: FaceTableInput): Uint8Array {
+  type Element = "u32" | "f32" | "mixed32";
+  const elements: Record<FaceTablePartSection, Element> = {
+    faces: "mixed32",
+    surfaces: "mixed32",
+    loops: "mixed32",
+    edges: "mixed32",
+    nodes: "mixed32",
+    faceRefs: "u32",
+    faceBoxes: "f32",
+  };
+  const sections: {
+    info: { name: string; part: number; length: number; element: Element };
+    bytes: Uint8Array;
+  }[] = [];
+  const palette: number[] = [];
+  const partBounds: Box[] = [];
+
+  if (parts.length === 0)
+    throw new Error("encodeFaceTable needs at least one part");
+
+  parts.forEach((part, partIndex) => {
+    const colour = part.colour ?? [0.5, 0.5, 0.5];
+    palette.push(
+      floatWord(colour[0]),
+      floatWord(colour[1]),
+      floatWord(colour[2]),
+      floatWord(part.roughness ?? 0.5),
+      floatWord(part.metallic ?? 0)
+    );
+    partBounds.push(part.table.faceCount > 0 ? part.table.bounds : [0, 0, 0, 0, 0, 0]);
+    for (const name of FACE_TABLE_PART_SECTIONS) {
+      const bytes =
+        name === "faces"
+          ? withPaletteIndex(part.table.sections.faces, partIndex)
+          : part.table.sections[name];
+      sections.push({
+        info: { name, part: partIndex, length: bytes.byteLength, element: elements[name] },
+        bytes,
+      });
+    }
+  });
+
+  const top = buildHierarchy(partBounds, 1);
+  const topBytes = wordBytes(nodeWords(top.nodes));
+  const refBytes = wordBytes(top.refs);
+  const paletteBytes = wordBytes(palette);
+  sections.push(
+    {
+      info: { name: "instanceNodes", part: -1, length: topBytes.byteLength, element: "mixed32" },
+      bytes: topBytes,
+    },
+    {
+      info: { name: "instanceRefs", part: -1, length: refBytes.byteLength, element: "u32" },
+      bytes: refBytes,
+    },
+    {
+      info: { name: "palette", part: -1, length: paletteBytes.byteLength, element: "f32" },
+      bytes: paletteBytes,
+    }
+  );
+
+  let offset = 0;
+  const sectionInfos = sections.map((section) => {
+    const info = { ...section.info, offset };
+    offset += section.info.length;
+    return info;
+  });
+
+  const worldMin = [Infinity, Infinity, Infinity];
+  const worldMax = [-Infinity, -Infinity, -Infinity];
+  for (const box of partBounds) {
+    for (let k = 0; k < 3; k += 1) {
+      worldMin[k] = Math.min(worldMin[k], box[k]);
+      worldMax[k] = Math.max(worldMax[k], box[k + 3]);
+    }
+  }
+  const header = {
+    version: 0,
+    frame: { length: "mm", up: "+z" },
+    build,
+    bounds: [...worldMin, ...worldMax],
+    tolerance:
+      tolerance ??
+      Math.max(
+        0,
+        ...parts.map((part) =>
+          Math.max(part.table.maxSurfaceFitError, part.table.maxTrimError)
+        )
+      ),
+    parts: parts.map((part, partIndex) => ({
+      id: partIndex,
+      name: part.name,
+      bounds: partBounds[partIndex],
+      color: partIndex,
+      faceCount: part.table.faceCount,
+      edgeCount: part.table.edgeCount,
+      nodeCount: part.table.nodeCount,
+      sections: Object.fromEntries(
+        sectionInfos
+          .filter((info) => info.part === partIndex)
+          .map((info) => [info.name, { offset: info.offset, length: info.length }])
+      ),
+    })),
+    instances: parts.map((_, partIndex) => ({
+      part: partIndex,
+      transform: [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+    })),
+    sections: sectionInfos,
+    layout: FACE_TABLE_LAYOUT,
+  };
+
+  const encoder = new TextEncoder();
+  let json = JSON.stringify(header);
+  json += " ".repeat((4 - (encoder.encode(json).byteLength % 4)) % 4);
+  const jsonBytes = encoder.encode(json);
+  const bodyOffset = 16 + jsonBytes.byteLength;
+  const bytes = new Uint8Array(bodyOffset + offset);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, TABLE_MAGIC, true);
+  view.setUint32(4, 0, true);
+  view.setUint32(8, jsonBytes.byteLength, true);
+  view.setUint32(12, bodyOffset, true);
+  bytes.set(jsonBytes, 16);
+  sections.forEach((section, index) =>
+    bytes.set(section.bytes, bodyOffset + sectionInfos[index].offset)
+  );
+  return bytes;
+}
+
+/**
+ * The face table of one shape as `TFT0` bytes: {@link extractFaceTablePart}
+ * then {@link encodeFaceTable} with a single part.
+ *
+ * @category Shape Export
+ */
+export function faceTable(
+  shapeInput: ShapeInput,
+  {
+    name = "shape",
+    colour,
+    build,
+    ...options
+  }: FaceTableOptions & {
+    name?: string;
+    colour?: [number, number, number];
+    build?: Record<string, unknown>;
+  } = {}
+): Uint8Array {
+  const table = extractFaceTablePart(shapeInput, { ...options, partIndex: 0 });
+  return encodeFaceTable({ build, parts: [{ name, colour, table }] });
+}

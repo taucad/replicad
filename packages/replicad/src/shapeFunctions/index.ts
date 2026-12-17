@@ -19,6 +19,7 @@ export * from "./casting.js";
 export * from "./geometry.js";
 export * from "./faceGeometry.js";
 export * from "./mesh.js";
+export * from "./faceTable.js";
 export * from "./export.js";
 export * from "./operations.js";
 export * from "./edgeOperations.js";
