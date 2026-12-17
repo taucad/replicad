@@ -32,9 +32,15 @@ afterEach(() => {
   setOperationCache(undefined);
 });
 
-const isClass = (value: unknown): value is { prototype: object } =>
-  typeof value === "function" &&
-  /^class\b/.test(Function.prototype.toString.call(value));
+// A routed constructor (see index.ts) is a proxy of its class: test the class.
+const isClass = (value: unknown): value is { prototype: object } => {
+  if (typeof value !== "function") return false;
+  const owner = (value as { prototype?: { constructor?: unknown } }).prototype
+    ?.constructor;
+  return /^class\b/.test(
+    Function.prototype.toString.call(typeof owner === "function" ? owner : value)
+  );
+};
 
 /** Prototypes of the exported classes and of every class they extend. */
 const exportedPrototypes = (): object[] => {

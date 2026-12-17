@@ -6,6 +6,7 @@ import { AnyShape } from "../shapes";
 import { makeBox, makeVertex } from "../shapeHelpers";
 import { DistanceQuery } from "../measureShape";
 import type { BoundingBox } from "../geom";
+import { _resolvingCallback } from "../operationCacheHook";
 
 const DISTANCE_EPSILON = 1e-6;
 const FLOATING_SAFETY_FACTOR = 32;
@@ -71,7 +72,8 @@ export abstract class Finder3d<Type extends FaceOrEdge> extends Finder<
    * @category Filter
    */
   when(filter: (filter: FilterFcn<Type>) => boolean): this {
-    this.filters.push(filter);
+    // A traced predicate may return a traced scalar, which is always truthy.
+    this.filters.push(_resolvingCallback("Finder.when", filter));
     return this;
   }
 

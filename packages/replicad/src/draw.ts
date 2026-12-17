@@ -41,6 +41,7 @@ import type { FinderFunction } from "./finders/definitions";
 import { fillet2D, chamfer2D } from "./blueprints/customCorners";
 import { edgeToCurve, edgeToCurveOnPlane } from "./curves";
 import { ocScope } from "./register";
+import { _resolveReturn } from "./operationCacheHook";
 import { BSplineApproximationConfig } from "./shapeHelpers";
 import { approximateForSVG } from "./blueprints/approximations";
 import { SingleFace } from "./finders";
@@ -568,7 +569,10 @@ export const drawParametricFunction = (
 ): Drawing => {
   const stepSize = (stop - start) / pointsCount;
   const points = [...Array(pointsCount + 1).keys()].map((t) => {
-    return func(start + t * stepSize);
+    return _resolveReturn(
+      "drawParametricFunction",
+      func(start + t * stepSize)
+    );
   });
 
   return drawPointsInterpolation(points, approximationConfig, { closeShape });

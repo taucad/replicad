@@ -1,12 +1,9 @@
-import Sketcher from "./Sketcher";
 import FaceSketcher, { BaseSketcher2d, BlueprintSketcher } from "./Sketcher2d";
 
-import { Point2D, BoundingBox2d, Curve2D, axis2d } from "./lib2d";
+import { Point2D, BoundingBox2d, Curve2D } from "./lib2d";
 import { GenericSketcher, SplineConfig } from "./sketcherlib";
 
 export {
-  axis2d,
-  Sketcher,
   BaseSketcher2d,
   FaceSketcher,
   BlueprintSketcher,
@@ -52,6 +49,7 @@ export type {
   OperationEffect,
   OperationRequest,
   OperationStep,
+  ResolveSite,
 } from "./operationCacheHook";
 export { finderClauses } from "./operationEffects";
 import { routedFunctions } from "./operationCache";
@@ -328,3 +326,74 @@ export const fuseBlueprints: typeof booleanOperations.fuseBlueprints = routedFun
 export const cutBlueprints: typeof booleanOperations.cutBlueprints = routedFunctions.cutBlueprints;
 export const intersectBlueprints: typeof booleanOperations.intersectBlueprints = routedFunctions.intersectBlueprints;
 export const makeProjectedEdges: typeof projection.makeProjectedEdges = routedFunctions.makeProjectedEdges;
+
+// Constructors and unrouted free functions that resolve traced arguments for
+// a cache that traces parameters (see `OperationCache.resolve`). Each
+// constructor is a proxy that only traps construction: `instanceof`, statics
+// and subclassing are the class's own. These replace the star exports of the
+// same names above.
+import {
+  routeConstructor,
+  tracedFunctions,
+} from "./operationCache";
+import SketcherClass from "./Sketcher";
+import SketchClass from "./sketches/Sketch";
+import CompoundSketchClass from "./sketches/CompoundSketch";
+import { Vector as VectorClass, Plane as PlaneClass } from "./geom";
+export const Sketcher = routeConstructor("Sketcher", SketcherClass);
+export type Sketcher = SketcherClass;
+export const Sketch = routeConstructor("Sketch", SketchClass);
+export type Sketch = SketchClass;
+export const CompoundSketch = routeConstructor(
+  "CompoundSketch",
+  CompoundSketchClass
+);
+export type CompoundSketch = CompoundSketchClass;
+export const Vector = routeConstructor("Vector", VectorClass);
+export type Vector = VectorClass;
+export const Plane = routeConstructor("Plane", PlaneClass);
+export type Plane = PlaneClass;
+export const {
+  asDir,
+  asPnt,
+  makeAx1,
+  makeAx2,
+  makeAx3,
+  makeDirection,
+  makeDirVector,
+  makePln,
+  createNamedPlane,
+  resolveDirection,
+  isPoint,
+  makePlane,
+  makePlaneFromFace,
+  translate,
+  rotate,
+  mirror,
+  scale,
+  getSingleFace,
+  combineFinderFilters,
+  atShapeExtremum,
+  topMost,
+  bottomMost,
+  leftMost,
+  rightMost,
+  frontMost,
+  backMost,
+  lookFromPlane,
+  isProjectionPlane,
+  axis2d,
+  organiseBlueprints,
+  isShape3D,
+  isWire,
+  measureShapeLinearProperties,
+  measureShapeSurfaceProperties,
+  measureShapeVolumeProperties,
+  exportSTEP,
+  createAssembly,
+  // Measurements report their value through `OperationCache.read`.
+  measureVolume,
+  measureArea,
+  measureLength,
+  measureDistanceBetween,
+} = tracedFunctions;

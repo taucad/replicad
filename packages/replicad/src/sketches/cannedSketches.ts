@@ -13,6 +13,7 @@ import Sketch from "./Sketch";
 import { Face } from "../shapes";
 import { Point2D } from "../lib2d";
 import { ocScope } from "../register";
+import { _resolveReturn } from "../operationCacheHook";
 import { roundedRectangleBlueprint } from "../blueprints/cannedBlueprints";
 
 export interface PlaneConfig {
@@ -219,7 +220,10 @@ export const sketchParametricFunction = (
 
     const stepSize = (stop - start) / pointsCount;
     const points = [...Array(pointsCount + 1).keys()].map((t) => {
-      const point = func(start + t * stepSize);
+      const point = _resolveReturn(
+        "sketchParametricFunction",
+        func(start + t * stepSize)
+      );
       return r(plane.toWorldCoords(point));
     });
 

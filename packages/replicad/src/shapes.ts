@@ -69,6 +69,7 @@ import {
 } from "./shapeFunctions/edgeOperations.js";
 import {
   _runOperation,
+  _resolvingCallback,
   _runStep,
   _selectedChamferValues,
   _selectedEdgeValues,
@@ -1050,7 +1051,10 @@ export class _3DShape<Type extends TopoDS_Shape>
 
     const selectedEdges = selectEdgeRadii(
       this.wrapped,
-      config,
+      // A traced radius function may return a traced scalar.
+      typeof config === "function"
+        ? _resolvingCallback("Shape.fillet", config)
+        : config,
       isFilletRadius,
       (edge) => new Edge(edge)
     );
@@ -1112,7 +1116,10 @@ export class _3DShape<Type extends TopoDS_Shape>
 
     const selectedEdges = selectEdgeRadii(
       this.wrapped,
-      config,
+      // A traced radius function may return a traced scalar.
+      typeof config === "function"
+        ? _resolvingCallback("Shape.chamfer", config)
+        : config,
       isChamferRadius,
       (edge) => new Edge(edge)
     );
