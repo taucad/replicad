@@ -112,6 +112,82 @@ test("decodeNativeFaceTablePart rejects foreign buffers", () => {
 
 // The published WASM may predate the native extractor: those tests skip
 // themselves at run time (OpenCascade is loaded in beforeAll, after collection).
+// A minimal TFN1 buffer: 256-byte header, one face section and one face-box
+// section, with the counts the caller chooses.
+const nativeBuffer = ({
+  faceCount = 1,
+  faceBytes = 64,
+  boxBytes = 24,
+  declaredFaceBytes = faceBytes,
+}: {
+  faceCount?: number;
+  faceBytes?: number;
+  boxBytes?: number;
+  declaredFaceBytes?: number;
+} = {}): Uint8Array => {
+  const bytes = new Uint8Array(256 + faceBytes + boxBytes);
+  const view = words(bytes);
+  view.setUint32(0, 0x314e4654, true);
+  view.setUint32(4, 1, true);
+  view.setUint32(12, 7, true);
+  view.setUint32(16, 256, true); // faces
+  view.setUint32(20, declaredFaceBytes, true);
+  for (let index = 1; index < 7; index += 1) {
+    const isBoxes = index === 6;
+    view.setUint32(16 + index * 8, isBoxes ? 256 + faceBytes : 256 + faceBytes + boxBytes, true);
+    view.setUint32(20 + index * 8, isBoxes ? boxBytes : 0, true);
+  }
+  view.setUint32(96, faceCount, true);
+  return bytes;
+};
+
+test("decodeNativeFaceTablePart rejects truncated and inconsistent buffers", () => {
+  expect(() => decodeNativeFaceTablePart(new Uint8Array(64))).toThrow(/Truncated/);
+  const truncated = nativeBuffer({ faceBytes: 0, boxBytes: 24, declaredFaceBytes: 64 });
+  expect(() => decodeNativeFaceTablePart(truncated)).toThrow(/runs past|does not match/);
+  expect(() => decodeNativeFaceTablePart(nativeBuffer({ faceCount: 2 }))).toThrow(
+    /does not match its face count/
+  );
+  expect(decodeNativeFaceTablePart(nativeBuffer()).faceCount).toBe(1);
+});
+
+test("decodeNativeFaceTablePart copies sections out of the input", () => {
+  const backing = new Uint8Array(1 + nativeBuffer().byteLength);
+  backing.set(nativeBuffer(), 1);
+  const input = backing.subarray(1); // an odd byte offset, as a Node Buffer can have
+  const part = decodeNativeFaceTablePart(input);
+  input[256] = 0xff;
+  expect(part.sections.faces[0]).toBe(0);
+  expect(part.sections.faces.byteOffset).toBe(0);
+});
+
+test("encodeFaceTable binds each part's faces to that part's palette entry", () => {
+  const first = syntheticPart();
+  const second = syntheticPart();
+  const table = encodeFaceTable({
+    parts: [
+      { name: "red", colour: [1, 0, 0], table: first },
+      { name: "blue", colour: [0, 0, 1], table: second },
+    ],
+  });
+  const header = readHeader(table);
+  const faces = header.json.sections.filter(
+    (section: { name: string }) => section.name === "faces"
+  );
+  const view = words(table);
+  expect(
+    faces.map((section: { offset: number }) =>
+      view.getUint32(header.bodyOffset + section.offset + 6 * 4, true)
+    )
+  ).toEqual([0, 1]);
+  // The input parts keep the index they were extracted with.
+  expect(words(second.sections.faces).getUint32(6 * 4, true)).toBe(0);
+});
+
+test("encodeFaceTable refuses an empty assembly", () => {
+  expect(() => encodeFaceTable({ parts: [] })).toThrow(/at least one part/);
+});
+
 describe("native face-table extractor", () => {
   const faceRecord = (part: FaceTablePart, index: number) => {
     const view = words(part.sections.faces);

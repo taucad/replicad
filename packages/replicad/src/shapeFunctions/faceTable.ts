@@ -99,20 +99,39 @@ export function hasFaceTableExtractor(): boolean {
 }
 
 const NATIVE_MAGIC = 0x314e4654; // 'TFN1'
+const NATIVE_HEADER_BYTES = 256;
+const NATIVE_MAX_SECTIONS = 10; // the directory runs from byte 16 to the counts at byte 96
+const FACE_RECORD_BYTES = 16 * 4;
+const FACE_BOX_BYTES = 6 * 4;
+/** Word of a face record that holds its palette (colour) index. */
+const FACE_PALETTE_WORD = 6;
 
 /** Decodes the native extractor's buffer (header described in face-table-extractor.cpp). */
 export function decodeNativeFaceTablePart(bytes: Uint8Array): FaceTablePart {
+  if (bytes.byteLength < NATIVE_HEADER_BYTES)
+    throw new Error("Truncated native face-table part buffer");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (view.getUint32(0, true) !== NATIVE_MAGIC)
     throw new Error("Not a native face-table part buffer");
   if (view.getUint32(4, true) !== 1)
     throw new Error("Unsupported native face-table part version");
   const sectionCount = view.getUint32(12, true);
+  if (sectionCount > NATIVE_MAX_SECTIONS)
+    throw new Error("Native face-table part declares too many sections");
+  // Every section is checked against the buffer before it is read, and copied
+  // into a fresh array so it neither aliases the input (a Node Buffer's slice is
+  // a view) nor sits at an offset an Int32Array view cannot start at.
   const section = (index: number): Uint8Array => {
     if (index >= sectionCount) return new Uint8Array(0);
     const offset = view.getUint32(16 + index * 8, true);
     const length = view.getUint32(20 + index * 8, true);
-    return bytes.slice(offset, offset + length);
+    if (offset % 4 !== 0 || length % 4 !== 0)
+      throw new Error(`Native face-table section ${index} is not 4-byte aligned`);
+    if (offset + length > bytes.byteLength)
+      throw new Error(`Native face-table section ${index} runs past the buffer`);
+    const copy = new Uint8Array(length);
+    copy.set(bytes.subarray(offset, offset + length));
+    return copy;
   };
   const real = (index: number): number =>
     view.getFloat64(128 + index * 8, true);
@@ -133,11 +152,17 @@ export function decodeNativeFaceTablePart(bytes: Uint8Array): FaceTablePart {
     .split("\n")
     .filter((line) => line.length > 0);
 
+  const faceCount = view.getUint32(96, true);
+  if (sections.faces.byteLength !== faceCount * FACE_RECORD_BYTES)
+    throw new Error("Native face-table faces section does not match its face count");
+  if (sections.faceBoxes.byteLength !== faceCount * FACE_BOX_BYTES)
+    throw new Error("Native face-table face boxes do not match its face count");
+
   return {
     sections,
     faceIds: ids(section(7)),
     edgeIds: ids(section(8)),
-    faceCount: view.getUint32(96, true),
+    faceCount,
     edgeCount: view.getUint32(100, true),
     nodeCount: view.getUint32(104, true),
     bounds: [real(0), real(1), real(2), real(3), real(4), real(5)],
@@ -312,6 +337,16 @@ const nodeWords = (nodes: HierarchyNode[]): number[] => {
   return words;
 };
 
+// Each face selects the palette entry of the part it is assembled as, whatever
+// index it was extracted with. The input part is left unchanged.
+const withPaletteIndex = (faces: Uint8Array, partIndex: number): Uint8Array => {
+  const copy = new Uint8Array(faces);
+  const view = new DataView(copy.buffer);
+  for (let offset = 0; offset < copy.byteLength; offset += FACE_RECORD_BYTES)
+    view.setUint32(offset + FACE_PALETTE_WORD * 4, partIndex, true);
+  return copy;
+};
+
 const wordBytes = (words: number[]): Uint8Array => {
   const bytes = new Uint8Array(words.length * 4);
   const view = new DataView(bytes.buffer);
@@ -348,6 +383,9 @@ export function encodeFaceTable({
   const palette: number[] = [];
   const partBounds: Box[] = [];
 
+  if (parts.length === 0)
+    throw new Error("encodeFaceTable needs at least one part");
+
   parts.forEach((part, partIndex) => {
     const colour = part.colour ?? [0.5, 0.5, 0.5];
     palette.push(
@@ -359,7 +397,10 @@ export function encodeFaceTable({
     );
     partBounds.push(part.table.faceCount > 0 ? part.table.bounds : [0, 0, 0, 0, 0, 0]);
     for (const name of FACE_TABLE_PART_SECTIONS) {
-      const bytes = part.table.sections[name];
+      const bytes =
+        name === "faces"
+          ? withPaletteIndex(part.table.sections.faces, partIndex)
+          : part.table.sections[name];
       sections.push({
         info: { name, part: partIndex, length: bytes.byteLength, element: elements[name] },
         bytes,
