@@ -261,6 +261,8 @@ export default defineBuild({
     "ReplicadMeshExtractor",
     "ReplicadEdgeMeshData",
     "ReplicadEdgeMeshExtractor",
+    "ReplicadFaceTableData",
+    "ReplicadFaceTableExtractor",
     "ReplicadRuntimeInfo",
     "ReplicadStepModelTools",
     "ReplicadPrototypeMeshData",
@@ -300,6 +302,14 @@ export default defineBuild({
     {
       file: "build-config/wrappers/edge-mesh-extractor.cpp",
       symbols: ["ReplicadEdgeMeshData", "ReplicadEdgeMeshExtractor"],
+    },
+    // After the hasher and both mesh extractors: it numbers faces and edges
+    // in their order and labels them with the same shape hash. Like the edge
+    // mesh extractor it runs no progress-scoped OCCT algorithm, so it takes
+    // no `ReplicadUserBreak`.
+    {
+      file: "build-config/wrappers/face-table-extractor.cpp",
+      symbols: ["ReplicadFaceTableData", "ReplicadFaceTableExtractor"],
     },
     {
       file: "build-config/wrappers/brep-io.cpp",
