@@ -33087,6 +33087,24 @@ declare class ReplicadEdgeMeshExtractor {
   [Symbol.dispose](): void;
 }
 
+declare class ReplicadFaceTableData {
+  constructor();
+  constructor(other: ReplicadFaceTableData);
+  getBytesPtr(): number;
+  getBytesSize(): number;
+  /** Releases the C++ object. The caller must ensure no further access. */
+  delete(): void;
+  [Symbol.dispose](): void;
+}
+
+declare class ReplicadFaceTableExtractor {
+  constructor();
+  static extract(shape: TopoDS_Shape, linearTolerance: number, angularTolerance: number, partIndex: number): ReplicadFaceTableData;
+  /** Releases the C++ object. The caller must ensure no further access. */
+  delete(): void;
+  [Symbol.dispose](): void;
+}
+
 declare class ReplicadMeshData {
   constructor();
   constructor(other: ReplicadMeshData);
@@ -34356,6 +34374,8 @@ export {
   ReplicadBooleanBatchResult,
   ReplicadEdgeMeshData,
   ReplicadEdgeMeshExtractor,
+  ReplicadFaceTableData,
+  ReplicadFaceTableExtractor,
   ReplicadMeshData,
   ReplicadMeshExtractor,
   ReplicadPrototypeEdgeMeshData,
@@ -34810,6 +34830,8 @@ export type OpenCascadeInstance = {
   ReplicadBooleanBatchResult: typeof ReplicadBooleanBatchResult;
   ReplicadEdgeMeshData: typeof ReplicadEdgeMeshData;
   ReplicadEdgeMeshExtractor: typeof ReplicadEdgeMeshExtractor;
+  ReplicadFaceTableData: typeof ReplicadFaceTableData;
+  ReplicadFaceTableExtractor: typeof ReplicadFaceTableExtractor;
   ReplicadMeshData: typeof ReplicadMeshData;
   ReplicadMeshExtractor: typeof ReplicadMeshExtractor;
   ReplicadPrototypeEdgeMeshData: typeof ReplicadPrototypeEdgeMeshData;
