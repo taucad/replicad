@@ -3,6 +3,11 @@ name: "Publish"
 # Publishes one workspace package to npm under the @taulabs scope through npm
 # trusted publishing (OIDC): no token is stored. Runs only by hand from main,
 # so every release is a deliberate choice.
+#
+# @taulabs/replicad-opencascadejs is not published from here: its release line
+# is the native-kernel-extensions branch (its own publish.yml), whose build
+# carries the native extensions and exports map consumers load. The copy under
+# packages/replicad-opencascadejs on main is the older in-repo build.
 on:
   workflow_dispatch:
     inputs:
@@ -13,7 +18,6 @@ on:
         type: choice
         options:
           - "@taulabs/replicad"
-          - "@taulabs/replicad-opencascadejs"
       tag:
         description: "npm dist-tag"
         required: true
@@ -60,7 +64,6 @@ jobs:
         run: |
           case "$PACKAGE" in
             "@taulabs/replicad") dir=packages/replicad ;;
-            "@taulabs/replicad-opencascadejs") dir=packages/replicad-opencascadejs ;;
             *) echo "no directory for $PACKAGE" >&2; exit 1 ;;
           esac
           mkdir -p "$RUNNER_TEMP/pack"
