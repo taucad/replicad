@@ -158,8 +158,26 @@ export interface OperationCache {
    * opaque scalar. `op` is `Class.member`, `get:Class.member` or the
    * exported function name. Never called for a read the library makes
    * itself.
+   *
+   * Closure rule: besides the evaluated-geometry queries above, every member
+   * or free function that is not an operation and returns a number to user
+   * code (itself, or inside arrays and plain objects, three levels deep)
+   * reports its result here: `Vector.x`, `get:Plane.origin`'s components
+   * through `get:Vector.x`, `polysideInnerRadius`. Reads are defined by
+   * exclusion: the only members that do not report are those the tracer
+   * declares modelled ({@link OperationCache.modelled}).
    */
   read?(op: string, receiver: object | undefined, value: unknown): unknown;
+  /**
+   * Optional, for a host that traces parameters: whether the tracer models
+   * the member or free function `op` (same names as `read`'s) itself. For a
+   * modelled call from user code the seam neither resolves the arguments
+   * nor reports the result: the implementation runs, as library code, with
+   * the values user code passed, and the tracer answers for it (for
+   * example by replacing the export, or by its scalars' own arithmetic).
+   * Only a member or function that is not an operation can be modelled.
+   */
+  modelled?(op: string): boolean;
 }
 
 /** Where `OperationCache.resolve` is called. */
@@ -353,6 +371,31 @@ export function _readValue<T>(
   return cache?.read && depth === userDepth && quiet === 0
     ? (cache.read(op, receiver, value) as T)
     : value;
+}
+
+/**
+ * Whether the installed tracer declares `op` modelled (see
+ * {@link OperationCache.modelled}).
+ *
+ * @ignore Used by operationCache.ts.
+ */
+export function _isModelled(op: string): boolean {
+  return activeCache?.modelled?.(op) === true;
+}
+
+/**
+ * Whether `value` is a number or holds one inside arrays or plain objects,
+ * three levels deep: what the closure rule reports.
+ *
+ * @ignore Used by operationCache.ts.
+ */
+export function _holdsNumber(value: unknown, level = 0): boolean {
+  if (typeof value === "number") return true;
+  if (level >= 3 || value === null || typeof value !== "object") return false;
+  if (Array.isArray(value))
+    return value.some((item) => _holdsNumber(item, level + 1));
+  if (!isPlainObject(value)) return false;
+  return Object.values(value).some((item) => _holdsNumber(item, level + 1));
 }
 
 /** @ignore Used by operationCache.ts. */

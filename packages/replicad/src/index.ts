@@ -384,6 +384,9 @@ export const {
   isProjectionPlane,
   axis2d,
   organiseBlueprints,
+  // A pure numeric helper: reports its result through `read` (the closure
+  // rule) unless the tracer declares it modelled.
+  polysideInnerRadius,
   isShape3D,
   isWire,
   measureShapeLinearProperties,

@@ -130,10 +130,12 @@ export interface TestTracerOptions {
   opaqueReads?: boolean;
   /** Run `compute` for operations (default true). */
   compute?: boolean;
+  /** Members and functions the tracer models itself (none by default). */
+  modelled?: readonly string[];
 }
 
 export const testTracer = (options: TestTracerOptions = {}): TestTracer => {
-  const { opaqueReads = true, compute = true } = options;
+  const { opaqueReads = true, compute = true, modelled } = options;
   const resolves: ResolveRecord[] = [];
   const reads: ReadRecord[] = [];
   const operations: OperationRecord[] = [];
@@ -171,5 +173,8 @@ export const testTracer = (options: TestTracerOptions = {}): TestTracer => {
       reads.push({ op, receiver, value });
       return opaqueReads ? opaque(value, `read:${op}`) : value;
     },
+    ...(modelled && {
+      modelled: (op: string): boolean => modelled.includes(op),
+    }),
   };
 };

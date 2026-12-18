@@ -21,6 +21,8 @@
  */
 import type { TopoDS_Shape } from "replicad-opencascadejs";
 import {
+  _holdsNumber,
+  _isModelled,
   _isTracingCache,
   _libraryCall,
   _readValue,
@@ -89,9 +91,23 @@ export const GEOMETRY_READS: ReadonlySet<string> = new Set(
 );
 
 /**
+ * What a member or function that is not an operation hands back to user code
+ * under the closure rule: a geometry read (`listed`), or any result holding a
+ * number, goes through `read`.
+ */
+const closeRead = (
+  op: string,
+  receiver: object | undefined,
+  value: unknown,
+  listed: boolean
+): unknown =>
+  listed || _holdsNumber(value) ? _readValue(op, receiver, value) : value;
+
+/**
  * A member that is not an operation, for a tracing cache: called from user
  * code, it resolves its arguments, runs the implementation as library code,
- * and reports a geometry read.
+ * and reports its result through `read` when it is a geometry read or holds
+ * a number (the closure rule), unless the tracer models the member.
  */
 const userMember = (
   op: string,
@@ -100,9 +116,10 @@ const userMember = (
 ) =>
   function (this: object, ...args: unknown[]): unknown {
     if (!_tracingUserCall()) return original.apply(this, args);
+    if (_isModelled(op)) return _libraryCall(() => original.apply(this, args));
     const resolved = _resolveArgs(op, args) as unknown[];
     const value = _libraryCall(() => original.apply(this, resolved));
-    return reads ? _readValue(op, this, value) : value;
+    return closeRead(op, this, value, reads);
   };
 
 const instrumentClass = (definition: ClassEffects, tracing: boolean): void => {
@@ -200,14 +217,14 @@ const instrumentClass = (definition: ClassEffects, tracing: boolean): void => {
       changed = true;
     }
     if (get && tracing) {
-      // Every getter user code reads runs as library code; a geometry read
-      // reports its value.
+      // Every getter user code reads runs as library code; a geometry read,
+      // or any value holding a number, reports it (the closure rule).
       const getter = get;
       const getOp = `get:${op}`;
       get = function (this: object): unknown {
         if (!_tracingUserCall()) return getter.call(this);
         const value = _libraryCall(() => getter.call(this));
-        return reads ? _readValue(getOp, this, value) : value;
+        return _isModelled(getOp) ? value : closeRead(getOp, this, value, reads);
       };
       changed = true;
     }
@@ -352,9 +369,10 @@ export const routeFunction = <F extends (...args: any[]) => any>(
 
 /**
  * A free function that is not an operation, for a tracing cache: called from
- * user code, it resolves its arguments, runs as library code and, if `reads`,
- * reports its result as a geometry read. Otherwise it calls the
- * implementation with the same arguments.
+ * user code, it resolves its arguments, runs as library code and reports its
+ * result through `read` when `reads` (a geometry measurement) or when the
+ * result holds a number (the closure rule), unless the tracer models it.
+ * Otherwise it calls the implementation with the same arguments.
  *
  * @ignore Exported for tests.
  */
@@ -368,9 +386,10 @@ export const traceFunction = <F extends (...args: any[]) => any>(
     if (!_tracingUserCall()) return original.apply(this, arguments as any);
     // eslint-disable-next-line prefer-rest-params
     const args = Array.prototype.slice.call(arguments);
+    if (_isModelled(op)) return _libraryCall(() => original.apply(this, args));
     const resolved = _resolveArgs(op, args) as unknown[];
     const value = _libraryCall(() => original.apply(this, resolved));
-    return reads ? _readValue(op, undefined, value) : value;
+    return closeRead(op, undefined, value, reads) as ReturnType<F>;
   };
   Object.defineProperty(traced, "name", { value: original.name || op });
   Object.defineProperty(traced, "length", { value: original.length });
@@ -434,12 +453,12 @@ export const routedFunctions = Object.fromEntries(
  * {@link traceFunction}); `reads` are evaluated-geometry measurements.
  *
  * Not listed: raw OpenCascade handles (`cast`, `downcast`, `iterTopo`,
- * `shapeType`), configuration and memory helpers, the seam itself, and
- * `polysideInnerRadius`. That one is a pure numeric helper: a traced scalar
- * passed to it reaches its arithmetic, whose coercion the tracer sees as an
- * escape; a tracer that models it does so by the export's identity. Resolving
- * its arguments here would turn the escape into a silent loss of the
- * dependency.
+ * `shapeType`), configuration and memory helpers and the seam itself.
+ *
+ * `polysideInnerRadius` is a pure numeric helper. Under the closure rule it
+ * resolves its arguments and reports its result through `read`, so the
+ * dependency is never lost silently; a tracer that models it declares it
+ * modelled, and the helper then runs with the scalars user code passed.
  */
 const tracedImplementations = {
   asDir: geom.asDir,
@@ -471,6 +490,7 @@ const tracedImplementations = {
   isProjectionPlane,
   axis2d,
   organiseBlueprints,
+  polysideInnerRadius: cannedSketches.polysideInnerRadius,
   isShape3D,
   isWire,
   measureShapeLinearProperties: measureShape.measureShapeLinearProperties,

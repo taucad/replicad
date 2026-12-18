@@ -279,7 +279,7 @@ describe("W23 every routed argument reaches resolve", () => {
     expect(tracer.operations).toEqual([]);
   });
 
-  test("unrouted free functions resolve their arguments; polysideInnerRadius is left to the tracer", () => {
+  test("unrouted free functions resolve their arguments", () => {
     const names = Object.keys(tracedFunctions);
     for (const name of names) {
       expect((replicad as Record<string, unknown>)[name]).toBe(
@@ -302,16 +302,11 @@ describe("W23 every routed argument reaches resolve", () => {
 
     // Real functions: a plane and a translation from scalars.
     const plane = replicad.makePlane("XY", [0, 0, scalar(5, "z")] as never);
-    expect(plane.origin.z).toBe(5);
+    // A number read back from the plane is a read (the closure rule).
+    expect((plane.origin.z as unknown as Scalar).value).toBe(5);
     plane.delete();
     expect(replicad.isPoint([scalar(1), scalar(2)] as never)).toBe(true);
-    // A pure numeric helper is not resolved: the scalar reaches its
-    // arithmetic, where the tracer sees the coercion as an escape.
-    resetCoercions();
-    expect(
-      replicad.polysideInnerRadius(scalar(10, "radius") as never, 4)
-    ).toBeCloseTo(10 * Math.cos(Math.PI / 4), 12);
-    expect(coercions).toContain("radius");
+    setOperationCache(undefined);
   });
 });
 
@@ -395,6 +390,109 @@ describe("W23 geometry reads reach read", () => {
     expect(tracer.reads).toEqual([]);
     setOperationCache(undefined);
     deleteAll([box, other, filleted, shelled, edge, point]);
+  });
+});
+
+describe("Release 2 closure rule: every number user code reads reports", () => {
+  test("a number derived from evaluated geometry through a member outside the read list reports", () => {
+    // W23's gap: makePlaneFromFace(face).origin reached user code unseen.
+    const box = makeBaseBox(10, 20, 30);
+    const face = box.faces.find(
+      (candidate) => candidate.boundingBox.bounds[0][2] === 30
+    )!;
+    const tracer = testTracer();
+    setOperationCache(tracer);
+    const plane = replicad.makePlaneFromFace(face);
+    const origin = plane.origin;
+    const z = origin.z;
+    const tuple = origin.toTuple();
+    setOperationCache(undefined);
+    expect((z as unknown as Scalar).value).toBeCloseTo(30, 9);
+    expect(holdsScalar(tuple)).toBe(true);
+    expect(tracer.reads.map(({ op }) => op)).toEqual([
+      "get:Vector.z",
+      "Vector.toTuple",
+    ]);
+    deleteAll([box, plane]);
+  });
+
+  test("results holding numbers in arrays and plain objects report; other results do not", () => {
+    const tracer = testTracer();
+    setOperationCache(tracer);
+    const numbers = traceFunction("probe.numbers", () => ({ at: [1, [2]] }));
+    const text = traceFunction("probe.text", () => "label");
+    const flag = traceFunction("probe.flag", () => true);
+    const nothing = traceFunction("probe.nothing", () => undefined);
+    const nested = numbers() as unknown as { at: [Scalar, [Scalar]] };
+    expect(text()).toBe("label");
+    expect(flag()).toBe(true);
+    expect(nothing()).toBeUndefined();
+    setOperationCache(undefined);
+    expect(nested.at[0]).toBeInstanceOf(Scalar);
+    expect(nested.at[1][0]).toBeInstanceOf(Scalar);
+    expect(tracer.reads.map(({ op }) => op)).toEqual(["probe.numbers"]);
+  });
+
+  test("polysideInnerRadius resolves its arguments and reports its result", () => {
+    const tracer = testTracer();
+    setOperationCache(tracer);
+    resetCoercions();
+    const radius = replicad.polysideInnerRadius(
+      scalar(10, "radius") as never,
+      scalar(4, "sides") as never,
+      scalar(-1, "sagitta") as never
+    );
+    setOperationCache(undefined);
+    expect(coercions).toEqual([]);
+    expect(
+      tracer.resolves
+        .filter(({ op }) => op === "polysideInnerRadius")
+        .map(({ index, traced }) => [index, traced])
+    ).toEqual([
+      [0, true],
+      [1, true],
+      [2, true],
+    ]);
+    expect(tracer.reads.map(({ op, value }) => [op, value])).toEqual([
+      ["polysideInnerRadius", 10 * Math.cos(Math.PI / 4) - 1],
+    ]);
+    expect(radius).toBeInstanceOf(Scalar);
+    expect((radius as unknown as Scalar).value).toBeCloseTo(
+      10 * Math.cos(Math.PI / 4) - 1,
+      12
+    );
+  });
+
+  test("a member or function the tracer declares modelled is left to it", () => {
+    const tracer = testTracer({
+      modelled: ["polysideInnerRadius", "get:Vector.z"],
+    });
+    setOperationCache(tracer);
+    resetCoercions();
+    // Not resolved, not reported: the scalar reaches the helper's own
+    // arithmetic, which a tracer that models the helper answers for.
+    expect(
+      replicad.polysideInnerRadius(scalar(10, "radius") as never, 4)
+    ).toBeCloseTo(10 * Math.cos(Math.PI / 4), 12);
+    expect(coercions).toEqual(["radius"]);
+    const vector = new Vector([1, 2, 3]);
+    expect(vector.z).toBe(3);
+    expect(vector.y).toBeInstanceOf(Scalar);
+    setOperationCache(undefined);
+    expect(
+      tracer.resolves.filter(({ op }) => op === "polysideInnerRadius")
+    ).toEqual([]);
+    expect(tracer.reads.map(({ op }) => op)).toEqual(["get:Vector.y"]);
+    vector.delete();
+  });
+
+  test("library code reads nothing: a traced build of the corpus reports no read", () => {
+    const tracer = testTracer();
+    setOperationCache(tracer);
+    const shapes = corpus(scalarParams({ width: 60, hole: 4, angle: 15 }));
+    setOperationCache(undefined);
+    expect(tracer.reads).toEqual([]);
+    deleteAll(shapes);
   });
 });
 
@@ -499,14 +597,15 @@ describe("W23 routed constructors", () => {
     const tracer = testTracer();
     setOperationCache(tracer);
     const vector = new Vector([scalar(1), scalar(2), scalar(3)] as never);
-    expect([vector.x, vector.y, vector.z]).toEqual([1, 2, 3]);
+    // Numbers read back reach user code through `read` (the closure rule).
+    expect(plain([vector.x, vector.y, vector.z])).toEqual([1, 2, 3]);
     const plane = new Plane(
       [scalar(0), scalar(0), scalar(10)] as never,
       [scalar(1), 0, 0] as never,
       [0, 0, scalar(1)] as never
     );
-    expect(plane.origin.toTuple()).toEqual([0, 0, 10]);
-    expect(plane.zDir.toTuple()).toEqual([0, 0, 1]);
+    expect(plain(plane.origin.toTuple())).toEqual([0, 0, 10]);
+    expect(plain(plane.zDir.toTuple())).toEqual([0, 0, 1]);
     expect(
       tracer.resolves
         .filter(({ op }) => op.startsWith("new "))
