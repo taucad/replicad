@@ -1,15 +1,5 @@
-import FaceSketcher, { BaseSketcher2d, BlueprintSketcher } from "./Sketcher2d";
-
-import { Point2D, BoundingBox2d, Curve2D } from "./lib2d";
-import { GenericSketcher, SplineConfig } from "./sketcherlib";
-
-export {
-  BaseSketcher2d,
-  FaceSketcher,
-  BlueprintSketcher,
-  BoundingBox2d,
-  Curve2D,
-};
+import type { Point2D } from "./lib2d";
+import type { GenericSketcher, SplineConfig } from "./sketcherlib";
 
 export type { GenericSketcher, SplineConfig, Point2D };
 
@@ -328,18 +318,77 @@ export const intersectBlueprints: typeof booleanOperations.intersectBlueprints =
 export const makeProjectedEdges: typeof projection.makeProjectedEdges = routedFunctions.makeProjectedEdges;
 
 // Constructors and unrouted free functions that resolve traced arguments for
-// a cache that traces parameters (see `OperationCache.resolve`). Each
-// constructor is a proxy that only traps construction: `instanceof`, statics
-// and subclassing are the class's own. These replace the star exports of the
-// same names above.
+// a cache that traces parameters (see `OperationCache.resolve`). Every
+// exported class is a proxy that only traps construction (`routeConstructor`):
+// `instanceof`, `prototype`, statics and subclassing are the class's own, and
+// with no tracing cache it constructs with the same arguments. Built from user
+// code under a tracer, its arguments resolve and its constructor body runs as
+// library code. One visible difference: `instance.constructor` is the class,
+// not the exported proxy (`new Sketch(...).constructor !== Sketch`). These
+// replace the star exports of the same names above; the library's own code
+// uses the classes.
+import type { TopoDS_Shape } from "replicad-opencascadejs";
 import {
   routeConstructor,
   tracedFunctions,
 } from "./operationCache";
+import type { Deletable } from "./register";
+import { WrappingObj as WrappingObjClass } from "./register";
 import SketcherClass from "./Sketcher";
+import FaceSketcherClass, {
+  BaseSketcher2d as BaseSketcher2dClass,
+  BlueprintSketcher as BlueprintSketcherClass,
+} from "./Sketcher2d";
 import SketchClass from "./sketches/Sketch";
 import CompoundSketchClass from "./sketches/CompoundSketch";
-import { Vector as VectorClass, Plane as PlaneClass } from "./geom";
+import SketchesClass from "./sketches/Sketches";
+import BlueprintClass from "./blueprints/Blueprint";
+import BlueprintsClass from "./blueprints/Blueprints";
+import CompoundBlueprintClass from "./blueprints/CompoundBlueprint";
+import {
+  BoundingBox2d as BoundingBox2dClass,
+  Curve2D as Curve2DClass,
+} from "./lib2d";
+import {
+  BoundingBox as BoundingBoxClass,
+  Plane as PlaneClass,
+  Transformation as TransformationClass,
+  Vector as VectorClass,
+} from "./geom";
+import {
+  Drawing as DrawingClass,
+  DrawingPen as DrawingPenClass,
+} from "./draw";
+import {
+  CompSolid as CompSolidClass,
+  Compound as CompoundClass,
+  Curve as CurveClass,
+  Edge as EdgeClass,
+  Face as FaceClass,
+  Shape as ShapeClass,
+  Shell as ShellClass,
+  Solid as SolidClass,
+  Surface as SurfaceClass,
+  Vertex as VertexClass,
+  Wire as WireClass,
+  _1DShape as _1DShapeClass,
+  _3DShape as _3DShapeClass,
+} from "./shapes";
+import {
+  DistanceQuery as DistanceQueryClass,
+  DistanceTool as DistanceToolClass,
+  LinearPhysicalProperties as LinearPhysicalPropertiesClass,
+  SurfacePhysicalProperties as SurfacePhysicalPropertiesClass,
+  VolumePhysicalProperties as VolumePhysicalPropertiesClass,
+} from "./measureShape";
+import { CornerFinder as CornerFinderClass } from "./finders/cornerFinder";
+import { EdgeFinder as EdgeFinderClass } from "./finders/edgeFinder";
+import { FaceFinder as FaceFinderClass } from "./finders/faceFinder";
+import { MeshShape as MeshShapeClass } from "./meshShapes";
+import { ProjectionCamera as ProjectionCameraClass } from "./projection/ProjectionCamera";
+import { AssemblyExporter as AssemblyExporterClass } from "./export/assemblyExporter";
+
+// Sketching and drawing.
 export const Sketcher = routeConstructor("Sketcher", SketcherClass);
 export type Sketcher = SketcherClass;
 export const Sketch = routeConstructor("Sketch", SketchClass);
@@ -349,10 +398,127 @@ export const CompoundSketch = routeConstructor(
   CompoundSketchClass
 );
 export type CompoundSketch = CompoundSketchClass;
+export const Sketches = routeConstructor("Sketches", SketchesClass);
+export type Sketches = SketchesClass;
+export const BaseSketcher2d = routeConstructor(
+  "BaseSketcher2d",
+  BaseSketcher2dClass
+);
+export type BaseSketcher2d = BaseSketcher2dClass;
+export const FaceSketcher = routeConstructor("FaceSketcher", FaceSketcherClass);
+export type FaceSketcher = FaceSketcherClass;
+export const BlueprintSketcher = routeConstructor(
+  "BlueprintSketcher",
+  BlueprintSketcherClass
+);
+export type BlueprintSketcher = BlueprintSketcherClass;
+export const Blueprint = routeConstructor("Blueprint", BlueprintClass);
+export type Blueprint = BlueprintClass;
+export const Blueprints = routeConstructor("Blueprints", BlueprintsClass);
+export type Blueprints = BlueprintsClass;
+export const CompoundBlueprint = routeConstructor(
+  "CompoundBlueprint",
+  CompoundBlueprintClass
+);
+export type CompoundBlueprint = CompoundBlueprintClass;
+export const Drawing = routeConstructor("Drawing", DrawingClass);
+export type Drawing = DrawingClass;
+export const DrawingPen = routeConstructor("DrawingPen", DrawingPenClass);
+export type DrawingPen = DrawingPenClass;
+export const BoundingBox2d = routeConstructor(
+  "BoundingBox2d",
+  BoundingBox2dClass
+);
+export type BoundingBox2d = BoundingBox2dClass;
+export const Curve2D = routeConstructor("Curve2D", Curve2DClass);
+export type Curve2D = Curve2DClass;
+export const ProjectionCamera = routeConstructor(
+  "ProjectionCamera",
+  ProjectionCameraClass
+);
+export type ProjectionCamera = ProjectionCameraClass;
+
+// Geometry.
 export const Vector = routeConstructor("Vector", VectorClass);
 export type Vector = VectorClass;
 export const Plane = routeConstructor("Plane", PlaneClass);
 export type Plane = PlaneClass;
+export const Transformation = routeConstructor(
+  "Transformation",
+  TransformationClass
+);
+export type Transformation = TransformationClass;
+export const BoundingBox = routeConstructor("BoundingBox", BoundingBoxClass);
+export type BoundingBox = BoundingBoxClass;
+
+// Shapes and kernel wrappers. Their constructors take OpenCascade handles,
+// not user scalars; routing them keeps their bodies' member calls library
+// reads when user code wraps a handle under a tracer.
+export const WrappingObj = routeConstructor("WrappingObj", WrappingObjClass);
+export type WrappingObj<Type extends Deletable> = WrappingObjClass<Type>;
+export const Shape = routeConstructor("Shape", ShapeClass);
+export type Shape<Type extends TopoDS_Shape> = ShapeClass<Type>;
+export const _1DShape = routeConstructor("_1DShape", _1DShapeClass);
+export type _1DShape<Type extends TopoDS_Shape> = _1DShapeClass<Type>;
+export const _3DShape = routeConstructor("_3DShape", _3DShapeClass);
+export type _3DShape<Type extends TopoDS_Shape> = _3DShapeClass<Type>;
+export const Vertex = routeConstructor("Vertex", VertexClass);
+export type Vertex = VertexClass;
+export const Edge = routeConstructor("Edge", EdgeClass);
+export type Edge = EdgeClass;
+export const Wire = routeConstructor("Wire", WireClass);
+export type Wire = WireClass;
+export const Face = routeConstructor("Face", FaceClass);
+export type Face = FaceClass;
+export const Shell = routeConstructor("Shell", ShellClass);
+export type Shell = ShellClass;
+export const Solid = routeConstructor("Solid", SolidClass);
+export type Solid = SolidClass;
+export const CompSolid = routeConstructor("CompSolid", CompSolidClass);
+export type CompSolid = CompSolidClass;
+export const Compound = routeConstructor("Compound", CompoundClass);
+export type Compound = CompoundClass;
+export const Curve = routeConstructor("Curve", CurveClass);
+export type Curve = CurveClass;
+export const Surface = routeConstructor("Surface", SurfaceClass);
+export type Surface = SurfaceClass;
+export const MeshShape = routeConstructor("MeshShape", MeshShapeClass);
+export type MeshShape = MeshShapeClass;
+export const AssemblyExporter = routeConstructor(
+  "AssemblyExporter",
+  AssemblyExporterClass
+);
+export type AssemblyExporter = AssemblyExporterClass;
+
+// Finders and measurements.
+export const EdgeFinder = routeConstructor("EdgeFinder", EdgeFinderClass);
+export type EdgeFinder = EdgeFinderClass;
+export const FaceFinder = routeConstructor("FaceFinder", FaceFinderClass);
+export type FaceFinder = FaceFinderClass;
+export const CornerFinder = routeConstructor("CornerFinder", CornerFinderClass);
+export type CornerFinder = CornerFinderClass;
+export const DistanceTool = routeConstructor("DistanceTool", DistanceToolClass);
+export type DistanceTool = DistanceToolClass;
+export const DistanceQuery = routeConstructor(
+  "DistanceQuery",
+  DistanceQueryClass
+);
+export type DistanceQuery = DistanceQueryClass;
+export const LinearPhysicalProperties = routeConstructor(
+  "LinearPhysicalProperties",
+  LinearPhysicalPropertiesClass
+);
+export type LinearPhysicalProperties = LinearPhysicalPropertiesClass;
+export const SurfacePhysicalProperties = routeConstructor(
+  "SurfacePhysicalProperties",
+  SurfacePhysicalPropertiesClass
+);
+export type SurfacePhysicalProperties = SurfacePhysicalPropertiesClass;
+export const VolumePhysicalProperties = routeConstructor(
+  "VolumePhysicalProperties",
+  VolumePhysicalPropertiesClass
+);
+export type VolumePhysicalProperties = VolumePhysicalPropertiesClass;
 export const {
   asDir,
   asPnt,

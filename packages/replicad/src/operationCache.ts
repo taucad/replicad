@@ -397,13 +397,14 @@ export const traceFunction = <F extends (...args: any[]) => any>(
 };
 
 /**
- * Routes a constructor for a tracing cache: `new Sketcher(...)`,
- * `new Sketch(...)`, `new CompoundSketch(...)`, `new Vector(...)` and
- * `new Plane(...)` from user code resolve their arguments (site
- * `new <op>`). index.ts exports the proxy under the class's name.
- * `instanceof`, statics, `prototype` and subclassing are those of the class:
- * the proxy only traps construction. With no tracing cache it constructs
- * with the same arguments.
+ * Routes a constructor for a tracing cache: `new <op>(...)` from user code
+ * resolves its arguments (site `new <op>`) and runs the constructor body as
+ * library code, so the library's own member calls in it are neither reported
+ * through `read` nor fed opaque values. index.ts exports every public class
+ * through it under the class's name. `instanceof`, statics, `prototype` and
+ * subclassing are those of the class: the proxy only traps construction, and
+ * an instance's `constructor` is the class. With no tracing cache it
+ * constructs with the same arguments.
  *
  * @ignore Exported for tests.
  */

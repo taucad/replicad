@@ -593,6 +593,115 @@ describe("W23 callback returns are resolved", () => {
 });
 
 describe("W23 routed constructors", () => {
+  // A class whose constructor a user can call is a proxy (`routeConstructor`)
+  // or is listed here with the reason it needs none.
+  const NOT_ROUTED: Record<string, string> = {};
+
+  test("every exported class is a routed constructor or excluded with a reason", () => {
+    const classes = Object.entries(replicad).filter(([, value]) => {
+      if (typeof value !== "function") return false;
+      const owner = (value as { prototype?: { constructor?: unknown } })
+        .prototype?.constructor;
+      return /^class\b/.test(
+        Function.prototype.toString.call(
+          typeof owner === "function" ? owner : value
+        )
+      );
+    }) as [string, { prototype: { constructor: unknown } }][];
+    expect(classes.length).toBeGreaterThan(40);
+    const problems: string[] = [];
+    for (const [name, value] of classes) {
+      const routed = value !== value.prototype.constructor;
+      if (routed && name in NOT_ROUTED)
+        problems.push(`${name}: routed and excluded`);
+      if (!routed && !(name in NOT_ROUTED)) problems.push(`${name}: not routed`);
+      if (routed)
+        expect((value as unknown as { name: string }).name, name).toBe(name);
+    }
+    for (const name of Object.keys(NOT_ROUTED))
+      if (!classes.some(([exported]) => exported === name))
+        problems.push(`${name}: excluded but not an exported class`);
+    expect(problems).toEqual([]);
+  });
+
+  // Plain numbers under a tracer: the constructor body is library code, so it
+  // reports no read and gets no opaque value back (it used to throw "Cannot
+  // normalize a vector with a zero norm" after reading Vector.Length).
+  test("ProjectionCamera from plain numbers under a tracer reads nothing and builds", () => {
+    const untraced = new replicad.ProjectionCamera([100, 0, 100]);
+    const tracer = testTracer();
+    setOperationCache(tracer);
+    const camera = new replicad.ProjectionCamera([100, 0, 100]);
+    setOperationCache(undefined);
+    expect(tracer.reads).toEqual([]);
+    expect(coercions).toEqual([]);
+    expect(camera).toBeInstanceOf(replicad.ProjectionCamera);
+    expect(camera.position.toTuple()).toEqual(untraced.position.toTuple());
+    expect(camera.direction.toTuple()).toEqual(untraced.direction.toTuple());
+    deleteAll([camera, untraced]);
+  });
+
+  test("FaceSketcher from plain numbers under a tracer reads nothing", () => {
+    const build = () => {
+      const box = makeBaseBox(10, 10, 10);
+      const face = box.faces[0]!;
+      const sketch = new replicad.FaceSketcher(face, [1, 1])
+        .hLine(2)
+        .vLine(2)
+        .close();
+      return { box, face, sketch };
+    };
+    const untraced = build();
+    const tracer = testTracer();
+    setOperationCache(tracer);
+    const traced = build();
+    setOperationCache(undefined);
+    expect(tracer.reads.map(({ op }) => op)).toEqual([]);
+    expect(coercions).toEqual([]);
+    expect(traced.sketch.wire.length).toBeCloseTo(untraced.sketch.wire.length);
+    deleteAll([
+      traced.sketch,
+      traced.face,
+      traced.box,
+      untraced.sketch,
+      untraced.face,
+      untraced.box,
+    ]);
+  });
+
+  test("BlueprintSketcher and DrawingPen resolve their scalars", () => {
+    for (const [name, build] of [
+      [
+        "BlueprintSketcher",
+        (s: (value: number) => number) =>
+          new replicad.BlueprintSketcher([s(2), 0]).hLine(5).vLine(5).close(),
+      ],
+      [
+        "DrawingPen",
+        (s: (value: number) => number) =>
+          new replicad.DrawingPen([s(1), 0]).hLine(3).vLine(3).close(),
+      ],
+    ] as const) {
+      const untraced = build((value) => value);
+      const tracer = testTracer();
+      setOperationCache(tracer);
+      resetCoercions();
+      const traced = build((value) => scalar(value, name) as unknown as number);
+      setOperationCache(undefined);
+      expect(coercions, name).toEqual([]);
+      expect(
+        tracer.resolves
+          .filter(({ op }) => op === `new ${name}`)
+          .map(({ index, traced: held }) => [index, held]),
+        name
+      ).toEqual([[0, true]]);
+      expect(tracer.reads, name).toEqual([]);
+      expect(traced.boundingBox.bounds, name).toEqual(
+        untraced.boundingBox.bounds
+      );
+    }
+  });
+
   test("Vector and Plane built from scalars resolve; instanceof, prototype and statics are the class's", () => {
     const tracer = testTracer();
     setOperationCache(tracer);
