@@ -68,14 +68,14 @@ const int32s = (view) =>
 
 for (const runtime of runtimes) {
   const variantTest = (name, callback) =>
-    test(`${runtime.name}: ${name}`, async (context) => {
+    test(`${runtime.name}: ${name}`, async () => {
       expect(
         existsSync(runtime.wasmPath),
         `Missing ${runtime.wasmPath}; run pnpm build first`
       ).toBe(true);
       const oc = await runtime.initialize(runtime.wasmPath);
-      // Builds made before the face-table extractor still load; skip there.
-      if (!oc.ReplicadFaceTableExtractor) context.skip();
+      // This package's own builds must carry the extractor.
+      expect(typeof oc.ReplicadFaceTableExtractor?.extract).toBe("function");
       await callback(oc);
     });
 
