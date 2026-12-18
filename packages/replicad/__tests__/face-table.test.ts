@@ -1,7 +1,10 @@
 import { describe, expect, test } from "vitest";
 import { drawCircle, drawRoundedRectangle, makeBaseBox } from "../src/index";
 import {
+  decodeFaceTableV1Part,
   decodeNativeFaceTablePart,
+  extractFaceTableV1Part,
+  nativeFaceTableVersion,
   encodeFaceTable,
   extractFaceTablePart,
   FACE_TABLE_LAYOUT,
@@ -259,6 +262,135 @@ describe("native face-table extractor", () => {
     expect(header.json.parts[0].name).toBe("plate");
     // Deterministic: a second extraction gives the same bytes.
     expect(faceTable(shape, { name: "plate" })).toEqual(table);
+    shape.delete();
+  });
+});
+
+// A TFN2 buffer assembled by hand (layout in face-table-extractor.cpp on the
+// opencascadejs native-extensions line): one plane face with one loop of one
+// line, so the decoder is tested on every build.
+const syntheticV1Buffer = (): Uint8Array => {
+  const u32 = (values: number[]) => new Uint8Array(new Uint32Array(values).buffer);
+  const f32 = (values: number[]) => new Uint8Array(new Float32Array(values).buffer);
+  const f64 = (values: number[]) => new Uint8Array(new Float64Array(values).buffer);
+  const face = [0, 0, 0, 1, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  const faceFloats = new Float32Array(new Uint32Array(face).buffer);
+  faceFloats.set([0, 10, 0, 5], 7);
+  const faceWords = Array.from(new Uint32Array(faceFloats.buffer));
+  const sections = [
+    u32(faceWords),
+    f32([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]),
+    u32([0, 1, 1, 0]),
+    u32([0, ...Array.from(new Uint32Array(new Float32Array([0, 0, 10, 0]).buffer)), 0, 0, 0]),
+    f32([]),
+    u32([0, 0xffffffff, 0, 2]),
+    f32([0, 0, 0, 10, 0, 0]),
+    f32([0, 0, 0, 10, 5, 0]),
+    f32([0, 10, 0, 0]),
+    new Uint8Array(new Int32Array([11]).buffer),
+    new Uint8Array(new Int32Array([22]).buffer),
+    f64([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]),
+    f64([NaN, 0, 0, 10, 0, NaN, NaN, NaN]),
+    f64([]),
+    f64([NaN, NaN, NaN, NaN, NaN, NaN, NaN, 0, 10, 0, 5, NaN, NaN, NaN, NaN, NaN]),
+    new TextEncoder().encode("face 3: no surface record\n"),
+  ];
+  const offsets: number[] = [];
+  let total = 384;
+  for (const section of sections) {
+    offsets.push(total);
+    total += Math.ceil(section.byteLength / 8) * 8;
+  }
+  const bytes = new Uint8Array(total);
+  const view = new DataView(bytes.buffer);
+  const head = [0x324e4654, 2, 384, 16];
+  head.forEach((value, index) => view.setUint32(index * 4, value, true));
+  sections.forEach((section, index) => {
+    view.setUint32((4 + index * 2) * 4, offsets[index], true);
+    view.setUint32((5 + index * 2) * 4, section.byteLength, true);
+    bytes.set(section, offsets[index]);
+  });
+  [1, 1, 1, 0, 12, 1, 2, 1].forEach((value, index) =>
+    view.setUint32((36 + index) * 4, value, true)
+  );
+  view.setUint32(48 * 4, 1, true);
+  view.setUint32(51 * 4, 7, true);
+  [0, 0, 0, 10, 5, 0, 0.25, 0.5].forEach((value, index) =>
+    view.setFloat64(256 + index * 8, value, true)
+  );
+  return bytes;
+};
+
+describe("face table version 1 part buffers (TFN2)", () => {
+  test("decodeFaceTableV1Part reads every section, shadow and count", () => {
+    const bytes = syntheticV1Buffer();
+    expect(nativeFaceTableVersion(bytes)).toBe(1);
+    // Read from a view that does not start at its buffer's first byte.
+    const padded = new Uint8Array(bytes.byteLength + 4);
+    padded.set(bytes, 4);
+    const part = decodeFaceTableV1Part(padded.subarray(4));
+    expect(part.counts).toEqual({
+      faces: 1,
+      loops: 1,
+      curves: 1,
+      trimPoles: 0,
+      surfaceWords: 12,
+      edges: 1,
+      edgePoints: 2,
+    });
+    expect(part.closed).toBe(true);
+    expect(part.material).toBe(7);
+    expect(part.sections.faces.length).toBe(16);
+    expect(part.sections.faces[6]).toBe(7);
+    expect(new Float32Array(part.sections.faces.buffer)[8]).toBe(10);
+    expect(part.sections.loops).toEqual(new Uint32Array([0, 1, 1, 0]));
+    expect(part.sections.curves.length).toBe(8);
+    expect(part.sections.edges[1]).toBe(0xffffffff);
+    expect(part.sections.edgePoints.length).toBe(6);
+    expect(Array.from(part.sections.loopBoxes)).toEqual([0, 10, 0, 0]);
+    expect(Array.from(part.faceIds)).toEqual([11]);
+    expect(Array.from(part.edgeIds)).toEqual([22]);
+    expect(part.shadows.faces[8]).toBe(10);
+    expect(Number.isNaN(part.shadows.faces[0])).toBe(true);
+    expect(part.shadows.curves[3]).toBe(10);
+    expect(part.bounds).toEqual([0, 0, 0, 10, 5, 0]);
+    expect(part.tolerance).toEqual({ surfaceFit: 0.5, trimApproximation: 0.25 });
+    expect(part.stats.leftHandedFrames).toBe(1);
+    expect(part.diagnostics).toEqual(["face 3: no surface record"]);
+    // Sections are copies: changing the input changes nothing decoded.
+    padded.fill(0);
+    expect(part.sections.faces[6]).toBe(7);
+  });
+
+  test("the two buffer versions refuse each other's decoder", () => {
+    const v1 = syntheticV1Buffer();
+    expect(() => decodeNativeFaceTablePart(v1)).toThrow(/decodeFaceTableV1Part/);
+    const v0 = new Uint8Array(256);
+    new DataView(v0.buffer).setUint32(0, 0x314e4654, true);
+    expect(nativeFaceTableVersion(v0)).toBe(0);
+    expect(() => decodeFaceTableV1Part(v0)).toThrow(/TFN2/);
+    expect(nativeFaceTableVersion(new Uint8Array(2))).toBeUndefined();
+    const truncated = v1.slice(0, 400);
+    expect(() => decodeFaceTableV1Part(truncated)).toThrow(/out of range/);
+  });
+
+  test("extractFaceTableV1Part names the version a build writes", (context) => {
+    if (!hasFaceTableExtractor()) context.skip();
+    const shape = makeBaseBox(10, 20, 30);
+    let version: 0 | 1 | undefined;
+    try {
+      extractFaceTableV1Part(shape);
+      version = 1;
+    } catch (error) {
+      expect(String(error)).toMatch(/version 0 \(TFN1\)/);
+      version = 0;
+    }
+    if (version === 1) {
+      const part = extractFaceTableV1Part(shape, { material: 2 });
+      expect(part.counts.faces).toBe(6);
+      expect(part.closed).toBe(true);
+      expect(part.sections.faces[6]).toBe(2);
+    }
     shape.delete();
   });
 });

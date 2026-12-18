@@ -6,14 +6,22 @@ import { unwrapShape, type ShapeInput } from "./shapeInput.js";
  * as one binary buffer, for renderers that draw BRep faces without a mesh.
  *
  * The native extractor (`ReplicadFaceTableExtractor`, in
- * `replicad-opencascadejs`) writes every per-part section in one call. This
- * module copies it out of the WASM heap and assembles the `TFT0` table: a
- * 16-byte prefix, a JSON header and the sections. The layout is the face table
- * of Tau's BRep field-rendering blueprint (Appendix A as amended by its S2 and
- * S6 spikes).
+ * `replicad-opencascadejs`) writes every per-part section in one call. Two
+ * buffer versions exist:
+ *
+ * - `TFN2` (face table version 1, `tau.face-table/1`): the version 1 record
+ *   layouts with their 64-bit shadows, the neutral part input a table
+ *   writer takes. {@link extractFaceTableV1Part} and
+ *   {@link decodeFaceTableV1Part} read it. This module writes no version 1
+ *   container: a table writer (Tau's `@taucad/brep-table-core`) does.
+ * - `TFN1` (version 0, built by `replicad-opencascadejs` 1.2.1-taulabs.2 and
+ *   earlier): {@link extractFaceTablePart} reads it and
+ *   {@link encodeFaceTable} assembles the `TFT0` table (prefix, JSON header,
+ *   sections; Appendix A of Tau's BRep field-rendering blueprint as amended
+ *   by its S2 and S6 spikes).
  *
  * Builds of `replicad-opencascadejs` without the extractor still load: check
- * {@link hasFaceTableExtractor} before calling {@link extractFaceTablePart}.
+ * {@link hasFaceTableExtractor}, then {@link nativeFaceTableVersion}.
  */
 
 export interface FaceTableOptions {
@@ -99,6 +107,56 @@ export function hasFaceTableExtractor(): boolean {
 }
 
 const NATIVE_MAGIC = 0x314e4654; // 'TFN1'
+const NATIVE_V1_MAGIC = 0x324e4654; // 'TFN2'
+
+const callExtractor = <T>(
+  shapeInput: ShapeInput,
+  tolerance: number,
+  angularTolerance: number,
+  index: number,
+  decode: (bytes: Uint8Array) => T
+): T => {
+  const extractor = nativeExtractor();
+  if (!extractor)
+    throw new Error(
+      "This replicad-opencascadejs build has no ReplicadFaceTableExtractor"
+    );
+  const oc = getOC();
+  const raw = extractor.extract(
+    unwrapShape(shapeInput),
+    tolerance,
+    angularTolerance,
+    index
+  );
+  try {
+    // Fresh view after extract(), which may have grown the memory. A copy, so
+    // a later memory.grow() cannot detach it.
+    const start = raw.getBytesPtr() >>> 0;
+    const bytes = new Uint8Array(oc.wasmMemory.buffer).slice(
+      start,
+      start + raw.getBytesSize()
+    );
+    return decode(bytes);
+  } finally {
+    raw.delete();
+  }
+};
+
+/**
+ * The face table version the native part buffer `bytes` carries: 0 for
+ * `TFN1`, 1 for `TFN2`, undefined for anything else.
+ *
+ * @category Shape Export
+ */
+export function nativeFaceTableVersion(bytes: Uint8Array): 0 | 1 | undefined {
+  if (bytes.byteLength < 4) return undefined;
+  const magic = new DataView(
+    bytes.buffer,
+    bytes.byteOffset,
+    bytes.byteLength
+  ).getUint32(0, true);
+  return magic === NATIVE_MAGIC ? 0 : magic === NATIVE_V1_MAGIC ? 1 : undefined;
+}
 const NATIVE_HEADER_BYTES = 256;
 const NATIVE_MAX_SECTIONS = 10; // the directory runs from byte 16 to the counts at byte 96
 const FACE_RECORD_BYTES = 16 * 4;
@@ -111,6 +169,10 @@ export function decodeNativeFaceTablePart(bytes: Uint8Array): FaceTablePart {
   if (bytes.byteLength < NATIVE_HEADER_BYTES)
     throw new Error("Truncated native face-table part buffer");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0, true) === NATIVE_V1_MAGIC)
+    throw new Error(
+      "A face table version 1 part buffer (TFN2): read it with decodeFaceTableV1Part"
+    );
   if (view.getUint32(0, true) !== NATIVE_MAGIC)
     throw new Error("Not a native face-table part buffer");
   if (view.getUint32(4, true) !== 1)
@@ -194,30 +256,212 @@ export function extractFaceTablePart(
   shapeInput: ShapeInput,
   { tolerance = 1e-3, angularTolerance = 0.1, partIndex = 0 }: FaceTableOptions = {}
 ): FaceTablePart {
-  const extractor = nativeExtractor();
-  if (!extractor)
-    throw new Error(
-      "This replicad-opencascadejs build has no ReplicadFaceTableExtractor"
-    );
-  const oc = getOC();
-  const raw = extractor.extract(
-    unwrapShape(shapeInput),
+  return callExtractor(
+    shapeInput,
     tolerance,
     angularTolerance,
-    partIndex
+    partIndex,
+    decodeNativeFaceTablePart
   );
-  try {
-    // Fresh view after extract(), which may have grown the memory. A copy, so
-    // a later memory.grow() cannot detach it.
-    const start = raw.getBytesPtr() >>> 0;
-    const bytes = new Uint8Array(oc.wasmMemory.buffer).slice(
-      start,
-      start + raw.getBytesSize()
-    );
-    return decodeNativeFaceTablePart(bytes);
-  } finally {
-    raw.delete();
-  }
+}
+
+/** Version 1 sections of one part, in the record layouts of `tau.face-table/1`. */
+export interface FaceTableV1Sections {
+  /** 16 `u32` words a face (kind, surface offset, first loop, loop count, flags, ordinal, material, `f32` box, reserved). */
+  faces: Uint32Array;
+  /** Surface records (`f32` values, `u32` counts), kinds 0 to 4 and 7. */
+  surfaces: Uint32Array;
+  /** 4 words a loop: first curve, curve count, flags (bit 0 outer), reserved. */
+  loops: Uint32Array;
+  /** 8 words a curve: header (type, degree << 8, flags << 16), then the type's words. */
+  curves: Uint32Array;
+  /** Homogeneous trim poles `(u·w, v·w, w)`. */
+  trimPoles: Float32Array;
+  /** 4 words an edge: face A, face B (`0xFFFFFFFF` for none), first point, point count. */
+  edges: Uint32Array;
+  /** Edge polyline points, 3 a point, part space. */
+  edgePoints: Float32Array;
+  /** The kernel's box of each face (derived; a table writer recomputes it). */
+  faceBoxes: Float32Array;
+  /** Each loop's parameter box (derived; a table writer recomputes it). */
+  loopBoxes: Float32Array;
+}
+
+/** 64-bit shadows: the `f64` value of every float word, `NaN` at `u32` words. */
+export interface FaceTableV1Shadows {
+  faces: Float64Array;
+  surfaces: Float64Array;
+  curves: Float64Array;
+  trimPoles: Float64Array;
+}
+
+/**
+ * One part of a face table version 1 as the native extractor wrote it
+ * (`TFN2`): the neutral part input a table writer takes, without the names,
+ * component ids and materials the host adds. Face frames are as the kernel
+ * gives them; the writer normalises left-handed ones (`leftHandedFrames`).
+ */
+export interface FaceTableV1Part {
+  sections: FaceTableV1Sections;
+  shadows: FaceTableV1Shadows;
+  /** Replicad shape hash per face ordinal: the mesh's `faceGroups[].faceId`. */
+  faceIds: Int32Array;
+  /** Replicad shape hash per edge ordinal: the mesh's `edgeGroups[].edgeId`. */
+  edgeIds: Int32Array;
+  /** The kernel's answer: every shell closed and every face in a shell. */
+  closed: boolean;
+  /** The material index written in every face record. */
+  material: number;
+  counts: {
+    faces: number;
+    loops: number;
+    curves: number;
+    trimPoles: number;
+    surfaceWords: number;
+    edges: number;
+    edgePoints: number;
+  };
+  /** Bounds of the part (min xyz, max xyz): the union of the face boxes. */
+  bounds: [number, number, number, number, number, number];
+  /** Largest errors, in mm, of a fitted surface and of an approximated trim; 0 when none. */
+  tolerance: { surfaceFit: number; trimApproximation: number };
+  stats: {
+    bezierPatches: number;
+    approximatedCurves: number;
+    fittedSurfaces: number;
+    leftHandedFrames: number;
+    exactRevolutions: number;
+    exactExtrusions: number;
+    skippedInternalEdges: number;
+    skippedSlitEdges: number;
+    skippedWires: number;
+    unorderedLoops: number;
+    untrimmedLoopsDropped: number;
+  };
+  /** One line per face or edge the extractor could not write exactly. */
+  diagnostics: string[];
+}
+
+const V1_SECTION_COUNT = 16;
+
+/**
+ * Decodes a face table version 1 part buffer (`TFN2`; header described in
+ * `face-table-extractor.cpp`). Every section is copied into its own aligned
+ * typed array.
+ *
+ * @category Shape Export
+ */
+export function decodeFaceTableV1Part(bytes: Uint8Array): FaceTableV1Part {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.byteLength < 384 || view.getUint32(0, true) !== NATIVE_V1_MAGIC)
+    throw new Error("Not a face table version 1 part buffer (TFN2)");
+  if (view.getUint32(4, true) !== 2)
+    throw new Error("Unsupported face table version 1 part buffer version");
+  if (view.getUint32(12, true) !== V1_SECTION_COUNT)
+    throw new Error("Unexpected section count in a TFN2 part buffer");
+  const word = (index: number): number => view.getUint32(index * 4, true);
+  const real = (index: number): number =>
+    view.getFloat64(256 + index * 8, true);
+  const section = (index: number): ArrayBuffer => {
+    const offset = word(4 + index * 2);
+    const length = word(5 + index * 2);
+    if (offset + length > bytes.byteLength)
+      throw new Error(`TFN2 section ${index} out of range`);
+    // A fresh, aligned copy: typed arrays of every element size can view it.
+    const copy = new Uint8Array(length);
+    copy.set(bytes.subarray(offset, offset + length));
+    return copy.buffer;
+  };
+  const diagnostics = new TextDecoder()
+    .decode(new Uint8Array(section(15)))
+    .split("\n")
+    .filter((line) => line.length > 0);
+  return {
+    sections: {
+      faces: new Uint32Array(section(0)),
+      surfaces: new Uint32Array(section(1)),
+      loops: new Uint32Array(section(2)),
+      curves: new Uint32Array(section(3)),
+      trimPoles: new Float32Array(section(4)),
+      edges: new Uint32Array(section(5)),
+      edgePoints: new Float32Array(section(6)),
+      faceBoxes: new Float32Array(section(7)),
+      loopBoxes: new Float32Array(section(8)),
+    },
+    faceIds: new Int32Array(section(9)),
+    edgeIds: new Int32Array(section(10)),
+    shadows: {
+      surfaces: new Float64Array(section(11)),
+      curves: new Float64Array(section(12)),
+      trimPoles: new Float64Array(section(13)),
+      faces: new Float64Array(section(14)),
+    },
+    closed: (word(43) & 1) === 1,
+    material: word(51),
+    counts: {
+      faces: word(36),
+      loops: word(37),
+      curves: word(38),
+      trimPoles: word(39),
+      surfaceWords: word(40),
+      edges: word(41),
+      edgePoints: word(42),
+    },
+    bounds: [real(0), real(1), real(2), real(3), real(4), real(5)],
+    tolerance: { surfaceFit: real(7), trimApproximation: real(6) },
+    stats: {
+      bezierPatches: word(44),
+      approximatedCurves: word(45),
+      fittedSurfaces: word(46),
+      leftHandedFrames: word(48),
+      exactRevolutions: word(49),
+      exactExtrusions: word(50),
+      skippedInternalEdges: real(8),
+      skippedSlitEdges: real(9),
+      skippedWires: real(10),
+      unorderedLoops: real(11),
+      untrimmedLoopsDropped: real(12),
+    },
+    diagnostics,
+  };
+}
+
+/**
+ * Extracts one part of a face table version 1 from a shape, in one WASM call:
+ * the version 1 sections and their 64-bit shadows, for a table writer.
+ * Needs a `replicad-opencascadejs` build whose extractor writes `TFN2`
+ * (1.2.1-taulabs.3 or later on its native-extensions line).
+ *
+ * Face and edge ordinals follow the native mesh extractors, so
+ * `faceIds[i]` is `mesh(shape).faceGroups[i].faceId` and `edgeIds[i]` is
+ * `meshEdges(shape).edgeGroups[i].edgeId` when every face meshes.
+ *
+ * @category Shape Export
+ */
+export function extractFaceTableV1Part(
+  shapeInput: ShapeInput,
+  {
+    tolerance = 1e-3,
+    angularTolerance = 0.1,
+    material = 0,
+  }: Omit<FaceTableOptions, "partIndex"> & {
+    /** Written into every face record as its material index. */
+    material?: number;
+  } = {}
+): FaceTableV1Part {
+  return callExtractor(
+    shapeInput,
+    tolerance,
+    angularTolerance,
+    material,
+    (bytes) => {
+      if (nativeFaceTableVersion(bytes) !== 1)
+        throw new Error(
+          "This replicad-opencascadejs build writes face table version 0 (TFN1); use extractFaceTablePart"
+        );
+      return decodeFaceTableV1Part(bytes);
+    }
+  );
 }
 
 export interface FaceTableInputPart {
