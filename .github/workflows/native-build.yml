@@ -6,6 +6,11 @@ name: "Native build"
 # a change to the wrappers or the build config can be built here. The job
 # uploads `dist/` and its sha256 digests; the committed `dist/` is what
 # publish.yml packs, so copy the artifact into the branch to adopt it.
+#
+# The job fails when a rebuilt `.wasm` differs from the committed one: the
+# build is reproducible (pinned toolchain images), so equal digests mean the
+# tests below ran on the bytes publish.yml packs. A change to `dist/` alone
+# runs the job too.
 on:
   pull_request:
     branches:
@@ -15,6 +20,7 @@ on:
       - "packages/replicad-opencascadejs/libcascade.config.ts"
       - "packages/replicad-opencascadejs/package.json"
       - "packages/replicad-opencascadejs/__tests__/**"
+      - "packages/replicad-opencascadejs/dist/**"
       - ".github/workflows/native-build.yml"
   workflow_dispatch:
 
@@ -49,6 +55,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # Digests of the committed WASM, taken before the build overwrites dist/.
+      - name: Committed digests
+        working-directory: packages/replicad-opencascadejs/dist
+        run: sha256sum replicad_single.wasm replicad_multi.wasm | tee "$RUNNER_TEMP/committed.sha256"
+
       - name: Build single
         run: pnpm --filter @taulabs/replicad-opencascadejs run buildSingle
 
@@ -65,9 +76,18 @@ jobs:
         working-directory: packages/replicad-opencascadejs/dist
         run: sha256sum *.wasm | tee wasm.sha256
 
+      # Uploads first, so a mismatch leaves the rebuilt dist/ to adopt.
       - name: Upload dist
         uses: actions/upload-artifact@v4
         with:
           name: replicad-opencascadejs-dist
           path: packages/replicad-opencascadejs/dist/
           retention-days: 14
+
+      - name: Rebuilt WASM equals the committed WASM
+        working-directory: packages/replicad-opencascadejs/dist
+        run: |
+          if ! sha256sum --check "$RUNNER_TEMP/committed.sha256"; then
+            echo "::error::The committed dist/*.wasm differs from a rebuild of this commit. Copy the uploaded replicad-opencascadejs-dist artifact into the branch."
+            exit 1
+          fi
