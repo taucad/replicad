@@ -925,7 +925,7 @@ describe("W23 inert without a tracer", () => {
     expect(_resolveArgs("probe", args)).toBe(args);
   });
 
-  test("with a cache that does not trace, nothing is resolved and described classes are untouched", () => {
+  test("with a cache that does not trace, nothing is resolved and described classes are untouched; finder clauses are logged (cache-level, not tracer-level)", () => {
     const resolved: boolean[] = [];
     const cache: OperationCache = {
       operation<T>(request: OperationRequest<T>): T {

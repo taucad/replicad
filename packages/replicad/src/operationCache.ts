@@ -47,6 +47,7 @@ import {
 } from "./operationEffects";
 import { Shape, isShape3D, isWire } from "./shapes";
 import { Finder } from "./finders/definitions";
+import { Plane, Vector } from "./geom";
 import { Finder3d } from "./finders/generic3dfinder";
 import { EdgeFinder } from "./finders/edgeFinder";
 import { FaceFinder } from "./finders/faceFinder";
@@ -296,32 +297,104 @@ const instrumentFinders = (): void => {
   restores.push(() => Object.defineProperty(prototype, "find", descriptor));
 };
 
-/** One clause user code called on a finder: its name and its arguments. */
-export type FinderClause = readonly [name: string, args: readonly unknown[]];
+/**
+ * One clause user code called on a finder: its name, its arguments as they
+ * ran (see {@link finderClauseLog}) and the finder's filter count once it
+ * had run.
+ */
+export type FinderClause = readonly [
+  name: string,
+  args: readonly unknown[],
+  filters: number
+];
+
+/**
+ * A finder's log: its clauses, its filter count after the last one, and
+ * checks that what the log assumes unchanged (arrays the library keeps,
+ * finders a combinator built) still is.
+ */
+type ClauseRecord = {
+  readonly clauses: readonly FinderClause[];
+  readonly filters: number;
+  readonly checks: readonly (() => boolean)[];
+};
 
 /**
  * Clause logs of finder instances, kept while a cache is installed. `false`
- * once the finder took a predicate (`when`), a clause threw or it was deleted.
+ * once the finder took a predicate (`when`), a clause threw, it was deleted
+ * or it was seen to differ from its log.
  */
-const clauseLogs = new WeakMap<object, FinderClause[] | false>();
-/** Clause calls running: a clause that calls another logs only itself. */
-let clauseDepth = 0;
+const clauseLogs = new WeakMap<object, ClauseRecord | false>();
+/**
+ * Finders inside a value clause: a clause the library calls inside another
+ * one on the same finder (`inPlane` calls `parallelTo`) is part of it and is
+ * not logged. Clauses on other finders are.
+ */
+const inClause = new Set<object>();
 
 type FinderState = {
   filters: readonly unknown[];
   _resources: unknown;
 };
 
-/** The log of a finder: as kept, or empty for a finder no clause has changed. */
-const currentLog = (finder: object): FinderClause[] | false => {
-  const log = clauseLogs.get(finder);
-  if (log !== undefined) return log;
-  const state = finder as unknown as Partial<FinderState>;
-  return Array.isArray(state.filters) &&
-    state.filters.length === 0 &&
-    state._resources != null
-    ? []
-    : false;
+const filterCount = (finder: object): number | undefined => {
+  const { filters } = finder as unknown as Partial<FinderState>;
+  return Array.isArray(filters) ? filters.length : undefined;
+};
+
+/**
+ * The log of a finder, or `false` when it does not describe the finder: the
+ * finder's filter count must be the log's plus `added` (the filter a
+ * combinator just pushed) and every check must hold. A finder no clause has
+ * changed gets an empty log.
+ */
+const recordOf = (finder: object, added = 0): ClauseRecord | false => {
+  let record = clauseLogs.get(finder);
+  if (record === undefined) {
+    const state = finder as unknown as Partial<FinderState>;
+    if (filterCount(finder) !== 0 || state._resources == null) return false;
+    record = { clauses: [], filters: 0, checks: [] };
+    clauseLogs.set(finder, record);
+  }
+  if (record === false) return false;
+  if (
+    filterCount(finder) !== record.filters + added ||
+    !record.checks.every((check) => check())
+  ) {
+    clauseLogs.set(finder, false);
+    return false;
+  }
+  return record;
+};
+
+/**
+ * An argument as the clause ran with it, by value: a `Vector` becomes its
+ * coordinates and a `Plane` its origin and directions, so a later change to
+ * the object does not change the log (the library copies both). An array is
+ * copied, and since the library may keep it (`inList`), a check that it is
+ * unchanged is added. Anything else is kept as it is.
+ */
+const snapshotArgument = (
+  value: unknown,
+  checks: (() => boolean)[]
+): unknown => {
+  if (value instanceof Vector) return Object.freeze([value.x, value.y, value.z]);
+  if (value instanceof Plane)
+    return Object.freeze({
+      origin: snapshotArgument(value.origin, checks),
+      xDir: snapshotArgument(value.xDir, checks),
+      zDir: snapshotArgument(value.zDir, checks),
+    });
+  if (Array.isArray(value)) {
+    const items = [...value];
+    checks.push(
+      () =>
+        value.length === items.length &&
+        items.every((item, index) => value[index] === item)
+    );
+    return Object.freeze(items.map((item) => snapshotArgument(item, checks)));
+  }
+  return value;
 };
 
 /**
@@ -330,10 +403,7 @@ const currentLog = (finder: object): FinderClause[] | false => {
  * resolution runs first and the log holds the values the clauses ran with.
  */
 const instrumentFinderClauses = (): void => {
-  const clauses = new Set<string>([
-    ...finderClauses.value,
-    ...finderClauses.combinator,
-  ]);
+  const values = new Set<string>(finderClauses.value);
   const predicates = new Set<string>(finderClauses.predicate);
   for (const target of [Finder, Finder3d, EdgeFinder, FaceFinder, CornerFinder]) {
     const prototype = target.prototype as unknown as Record<string, unknown>;
@@ -342,11 +412,19 @@ const instrumentFinderClauses = (): void => {
       if (typeof descriptor.value !== "function") continue;
       const original = descriptor.value as (...args: unknown[]) => unknown;
       let value: (this: object, ...args: unknown[]) => unknown;
-      if (clauses.has(key) || predicates.has(key)) {
+      if (values.has(key) || predicates.has(key)) {
+        // No user code runs inside a value clause.
         value = function (this: object, ...args: unknown[]): unknown {
-          if (clauseDepth > 0) return original.apply(this, args);
-          const log = currentLog(this);
-          clauseDepth += 1;
+          if (inClause.has(this)) return original.apply(this, args);
+          const before = recordOf(this);
+          const checks: (() => boolean)[] = [];
+          const logged =
+            before === false || predicates.has(key)
+              ? undefined
+              : bypassOperationCache(() =>
+                  args.map((arg) => snapshotArgument(arg, checks))
+                );
+          inClause.add(this);
           let result: unknown;
           try {
             result = original.apply(this, args);
@@ -354,22 +432,95 @@ const instrumentFinderClauses = (): void => {
             clauseLogs.set(this, false);
             throw error;
           } finally {
-            clauseDepth -= 1;
+            inClause.delete(this);
           }
-          if (log === false || predicates.has(key)) clauseLogs.set(this, false);
-          else {
-            log.push([key, args.map((arg) => (Array.isArray(arg) ? [...arg] : arg))]);
-            clauseLogs.set(this, log);
+          const filters = filterCount(this);
+          if (before === false || logged === undefined || filters === undefined)
+            clauseLogs.set(this, false);
+          else
+            clauseLogs.set(this, {
+              clauses: [...before.clauses, [key, logged, filters]],
+              filters,
+              checks: [...before.checks, ...checks],
+            });
+          return result;
+        };
+      } else if (key === "and") {
+        // `and` runs its callbacks on the finder itself: their clauses are
+        // logged on it as they run, and `and` adds nothing of its own.
+        value = function (this: object, ...args: unknown[]): unknown {
+          try {
+            return original.apply(this, args);
+          } catch (error) {
+            clauseLogs.set(this, false);
+            throw error;
           }
+        };
+      } else if (key === "not" || key === "either") {
+        // The callbacks build new finders, whose clauses are logged on them;
+        // the combinator is logged with those logs as they are when each
+        // callback returns, and checked unchanged whenever it is read.
+        value = function (this: object, ...args: unknown[]): unknown {
+          if (inClause.has(this)) return original.apply(this, args);
+          const built: { finder: object; record: ClauseRecord | false }[] = [];
+          const capture =
+            (callback: unknown) =>
+            (finder: object, ...rest: unknown[]): unknown => {
+              const returned = (callback as (...a: unknown[]) => unknown)(
+                finder,
+                ...rest
+              );
+              built.push({ finder, record: recordOf(finder) });
+              return returned;
+            };
+          const [callbacks, ...rest] = args;
+          const wrapped = Array.isArray(callbacks)
+            ? callbacks.map((callback) =>
+                typeof callback === "function" ? capture(callback) : callback
+              )
+            : typeof callbacks === "function"
+            ? capture(callbacks)
+            : callbacks;
+          const before = recordOf(this);
+          let result: unknown;
+          try {
+            result = original.apply(this, [wrapped, ...rest]);
+          } catch (error) {
+            clauseLogs.set(this, false);
+            throw error;
+          }
+          const expected = Array.isArray(callbacks) ? callbacks.length : 1;
+          const after = before === false ? false : recordOf(this, 1);
+          const filters = filterCount(this);
+          if (
+            after === false ||
+            filters === undefined ||
+            built.length !== expected ||
+            built.some(({ record }) => record === false)
+          ) {
+            clauseLogs.set(this, false);
+            return result;
+          }
+          const logs = built.map(({ record }) => (record as ClauseRecord).clauses);
+          clauseLogs.set(this, {
+            clauses: [...after.clauses, [key, logs, filters]],
+            filters,
+            checks: [
+              ...after.checks,
+              ...built.map(
+                ({ finder, record }) =>
+                  () =>
+                    recordOf(finder) === record
+              ),
+            ],
+          });
           return result;
         };
       } else if (key === "clone") {
         value = function (this: object, ...args: unknown[]): unknown {
           const copy = original.apply(this, args);
-          if (copy !== null && typeof copy === "object") {
-            const log = currentLog(this);
-            clauseLogs.set(copy, log === false ? false : [...log]);
-          }
+          if (copy !== null && typeof copy === "object")
+            clauseLogs.set(copy, recordOf(this));
           return copy;
         };
       } else if (key === "delete") {
@@ -385,23 +536,39 @@ const instrumentFinderClauses = (): void => {
 };
 
 /**
+ * @ignore Seam for an operation cache; user code has no use for it.
+ *
  * The clauses user code called on a finder instance, in order, for a cache
  * that describes a finder passed inside an argument
  * (`fillet({ filter: new EdgeFinder().inDirection("Z"), radius })`) by its
- * clauses instead of its object identity. Arguments are as the clauses ran
- * with them; a combinator's arguments are its finder callbacks.
+ * clauses instead of its object identity.
+ *
+ * Each clause carries its arguments as it ran with them, by value: a
+ * `Vector` as its coordinates, a `Plane` as `{ origin, xDir, zDir }`, arrays
+ * copied. `and` is not logged: the clauses its callbacks call on the finder
+ * are. `not` and `either` carry, in place of their callbacks, the clause logs
+ * of the finders the callbacks built, one for each. Each clause also
+ * carries the finder's filter count after it ran; the last one equals the
+ * finder's filter count whenever a log is returned.
  *
  * `undefined` when the clauses cannot describe the finder: it is not a
- * finder, it took a predicate (`when`), a clause threw, it was deleted, or it
+ * finder, it took a predicate (`when`), a clause threw, it was deleted, it
  * was changed while no cache was installed (clauses are recorded only while
- * one is).
+ * one is), or it, an array a clause kept, or a finder a combinator built
+ * changed in a way its log does not show.
+ *
+ * Values are as the clause wrapper received them. With a tracing cache that
+ * resolves user arguments before the library runs (every finder clause
+ * today, since no tracer models them), they are resolved values. A tracer
+ * that declared `Finder.*` modelled would skip that resolution, and the log
+ * would hold the traced values.
  */
 export const finderClauseLog = (
   finder: unknown
 ): readonly FinderClause[] | undefined => {
   if (!(finder instanceof Finder)) return undefined;
-  const log = currentLog(finder);
-  return log === false ? undefined : log;
+  const record = recordOf(finder);
+  return record === false ? undefined : record.clauses;
 };
 
 /**

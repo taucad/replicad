@@ -15,6 +15,8 @@ import {
   EdgeFinder,
   FaceFinder,
   finderClauseLog,
+  Plane,
+  Vector,
   makeBaseBox,
   makeLine,
   assembleWire,
@@ -171,23 +173,150 @@ describe("finder clause logs", () => {
     setOperationCache(recordingCache().cache);
     const finder = new EdgeFinder().inDirection("Z").ofLength(10);
     expect(finderClauseLog(finder)).toEqual([
-      ["inDirection", ["Z"]],
-      ["ofLength", [10]],
+      ["inDirection", ["Z"], 1],
+      ["ofLength", [10], 2],
     ]);
-    // A clause the library calls inside another one is not logged.
+    // A clause the library calls inside another one on the same finder is
+    // part of it (`inPlane` calls `parallelTo`, which calls `atAngleWith`).
     expect(finderClauseLog(new FaceFinder().inPlane("XY", 2))).toEqual([
-      ["inPlane", ["XY", 2]],
+      ["inPlane", ["XY", 2], 2],
     ]);
     const copy = finder.clone().inDirection("X");
     expect(finderClauseLog(copy)).toHaveLength(3);
     expect(finderClauseLog(finder)).toHaveLength(2);
     expect(finderClauseLog(new EdgeFinder())).toEqual([]);
-    const either = (f: EdgeFinder) => f.inDirection("X");
-    expect(finderClauseLog(new EdgeFinder().either([either]))).toEqual([
-      ["either", [[either]]],
+    // `either` and `not` carry the logs of the finders their callbacks built;
+    // `and` logs the clauses its callbacks call on the finder itself.
+    expect(
+      finderClauseLog(
+        new EdgeFinder()
+          .either([(f) => f.inDirection("X"), (f) => f.inDirection("Y")])
+          .not((f) => f.ofLength(10))
+          .and([(f) => f.inDirection("Z")])
+      )
+    ).toEqual([
+      [
+        "either",
+        [[["inDirection", ["X"], 1]], [["inDirection", ["Y"], 1]]],
+        1,
+      ],
+      ["not", [[["ofLength", [10], 1]]], 2],
+      ["inDirection", ["Z"], 3],
     ]);
     finder.delete();
     copy.delete();
+  });
+
+  test("a log describes the selection its finder makes (rev5 B1)", () => {
+    setOperationCache(recordingCache().cache);
+    // (a) A combinator's callbacks are logged as they ran, not re-run later
+    // against what their closure holds by then.
+    let direction = "X";
+    const either = new EdgeFinder().either([
+      (f) => f.inDirection(direction as "X"),
+    ]);
+    direction = "Z";
+    expect(finderClauseLog(either)).toEqual([
+      ["either", [[["inDirection", ["X"], 1]]], 1],
+    ]);
+    // A finder a combinator built that changes afterwards voids the log.
+    let leaked: EdgeFinder | undefined;
+    const leaking = new EdgeFinder().not((f) => (leaked = f.inDirection("X")));
+    expect(finderClauseLog(leaking)).toHaveLength(1);
+    leaked!.inDirection("Y");
+    expect(finderClauseLog(leaking)).toBeUndefined();
+    // (b) Plane and Vector arguments are logged by value.
+    const plane = new Plane([0, 0, 0], [1, 0, 0], [0, 0, 1]);
+    const inPlane = new EdgeFinder().inPlane(plane);
+    const vector = new Vector([0, 0, 1]);
+    const inDirection = new EdgeFinder().inDirection(vector);
+    plane.origin = new Vector([0, 0, 10]);
+    vector.rotate(90, [0, 0, 0], [1, 0, 0]);
+    expect(finderClauseLog(inPlane)).toEqual([
+      ["inPlane", [{ origin: [0, 0, 0], xDir: [1, 0, 0], zDir: [0, 0, 1] }], 2],
+    ]);
+    expect(finderClauseLog(inDirection)).toEqual([
+      ["inDirection", [[0, 0, 1]], 1],
+    ]);
+    // An array the library keeps (`inList`) that changes voids the log.
+    const box = makeBaseBox(10, 10, 10);
+    const edges = box.edges;
+    const inList = new EdgeFinder().inList(edges);
+    expect(finderClauseLog(inList)).toHaveLength(1);
+    edges.pop();
+    expect(finderClauseLog(inList)).toBeUndefined();
+    // (c) A clause on another finder inside a combinator's callback is
+    // logged on that finder.
+    const other = new EdgeFinder().inDirection("X");
+    new EdgeFinder().and([
+      (f) => {
+        other.inPlane("XY", 10);
+        return f;
+      },
+    ]);
+    expect(finderClauseLog(other)).toEqual([
+      ["inDirection", ["X"], 1],
+      ["inPlane", ["XY", 10], 3],
+    ]);
+    // A filter the log does not show (here added with no cache) voids it.
+    const unlogged = new EdgeFinder().inDirection("X");
+    setOperationCache(undefined);
+    unlogged.inDirection("Y");
+    setOperationCache(recordingCache().cache);
+    expect(finderClauseLog(unlogged)).toBeUndefined();
+    setOperationCache(undefined);
+    [either, leaking, inPlane, inDirection, inList, other, unlogged, plane, vector, box].forEach(
+      (value) => value.delete()
+    );
+  });
+
+  test("each rev5 B1 case keyed by its log equals reuse off", () => {
+    const models: Record<string, (p: number) => AnyShape> = {
+      combinator: (p) => {
+        let direction = p === 0 ? "X" : "Y";
+        const filter = new EdgeFinder().either([
+          (f) => f.inDirection(direction as "X"),
+        ]);
+        direction = "Z";
+        return makeBaseBox(30, 20, 10).fillet({ radius: 1, filter });
+      },
+      plane: (p) => {
+        const plane = new Plane([0, 0, p === 0 ? 10 : 0], [1, 0, 0], [0, 0, 1]);
+        const filter = new EdgeFinder().inPlane(plane);
+        plane.origin = new Vector([0, 0, 10]);
+        return makeBaseBox(30, 20, 10).fillet({ radius: 1, filter });
+      },
+      nested: (p) => {
+        const filter = new EdgeFinder().inDirection("X");
+        new EdgeFinder().and([
+          (f) => {
+            if (p === 1) filter.inPlane("XY", 10);
+            return f;
+          },
+        ]);
+        return makeBaseBox(30, 20, 10).fillet({ radius: 1, filter });
+      },
+    };
+    for (const [name, model] of Object.entries(models)) {
+      const off = [0, 1].map((p) => {
+        const shape = model(p);
+        const print = fingerprint([shape]);
+        shape.delete();
+        return print;
+      });
+      expect(off[0], name).not.toEqual(off[1]);
+      const cache = createTestCache();
+      setOperationCache(cache.cache);
+      const on = [0, 1, 0, 1].map((p) => {
+        cache.beginBuild();
+        const shape = model(p);
+        const print = bypassOperationCache(() => fingerprint([shape]));
+        return print;
+      });
+      setOperationCache(undefined);
+      cache.dispose();
+      expect(on, name).toEqual([off[0], off[1], off[0], off[1]]);
+    }
   });
 
   test("a predicate, a deletion or a change made with no cache leaves no log", () => {
@@ -207,7 +336,7 @@ describe("finder clause logs", () => {
   test("with a tracing cache the log holds the values the clauses ran with", () => {
     setOperationCache(testTracer());
     const finder = new FaceFinder().inPlane("XY", scalar(4) as unknown as number);
-    expect(finderClauseLog(finder)).toEqual([["inPlane", ["XY", 4]]]);
+    expect(finderClauseLog(finder)).toEqual([["inPlane", ["XY", 4], 2]]);
     finder.delete();
   });
 
@@ -246,6 +375,38 @@ describe("finder clause logs", () => {
     cache.dispose();
     expect(miss).toEqual(off);
     expect(hit).toEqual(off);
+  });
+  test("after a hit, a kept finder stays usable and a released one is opaque", () => {
+    const cache = createTestCache();
+    setOperationCache(cache.cache);
+    const run = () => {
+      const box = makeBaseBox(10, 10, 10);
+      const kept = new EdgeFinder().inDirection("Z");
+      const released = new EdgeFinder().inDirection("Z");
+      const a = box.fillet({ radius: 1, filter: kept, keep: true });
+      const b = box.fillet({ radius: 1, filter: released });
+      return { box, kept, released, a, b };
+    };
+    cache.beginBuild();
+    const first = run();
+    cache.beginBuild();
+    const second = run();
+    // Stats are per build: the second build is all hits.
+    expect(cache.stats.misses).toBe(0);
+    expect(cache.stats.opaque).toBe(0);
+    // The kept finder still selects: its log is intact and it keys a hit.
+    expect(finderClauseLog(second.kept)).toEqual([["inDirection", ["Z"], 1]]);
+    const again = second.box.fillet({ radius: 1, filter: second.kept, keep: true });
+    expect(cache.stats.opaque).toBe(0);
+    expect(bypassOperationCache(() => second.kept.find(second.box))).toHaveLength(4);
+    // The released one was deleted by the hit, so it has no log.
+    expect(finderClauseLog(second.released)).toBeUndefined();
+    // A second use is not keyed by its old clauses: it is opaque.
+    const reused = second.box.fillet({ radius: 1, filter: second.released });
+    expect(cache.stats.opaque).toBe(1);
+    setOperationCache(undefined);
+    cache.dispose();
+    void [first, again, reused];
   });
 });
 

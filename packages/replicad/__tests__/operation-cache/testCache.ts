@@ -21,6 +21,7 @@ import {
   Sketch,
   Sketches,
   Vector,
+  type FinderClause,
   type OperationCache,
   type OperationRequest,
   type OperationStep,
@@ -275,19 +276,25 @@ export function createTestCache(options: TestCacheOptions = {}) {
     const clauses = finderClauseLog(value);
     if (clauses !== undefined) {
       // A finder instance, by its clauses: value clauses by their values,
-      // combinators by their recorded callbacks.
-      const parts: unknown[] = [];
-      for (const [name, args] of clauses) {
-        const described = combinators.has(name)
-          ? (Array.isArray(args[0]) ? args[0] : [args[0]]).map((entry) =>
-              typeof entry === "function" ? recordFinder(entry) : undefined
-            )
-          : args.map((entry) => canonical(entry));
-        if (described.some((part) => typeof part !== "string")) {
-          reason = "finder not declarative";
-          return undefined;
+      // `not` and `either` by the logs of the finders their callbacks built.
+      const describe = (log: readonly FinderClause[]): unknown[] | undefined => {
+        const parts: unknown[] = [];
+        for (const [name, args] of log) {
+          const described = combinators.has(name)
+            ? (args as readonly (readonly FinderClause[])[]).map((sub) => {
+                const nested = describe(sub);
+                return nested && JSON.stringify(nested);
+              })
+            : args.map((entry) => canonical(entry));
+          if (described.some((part) => typeof part !== "string")) return undefined;
+          parts.push([name, described]);
         }
-        parts.push([name, described]);
+        return parts;
+      };
+      const parts = describe(clauses);
+      if (parts === undefined) {
+        reason = "finder not declarative";
+        return undefined;
       }
       const kind =
         value instanceof EdgeFinder
