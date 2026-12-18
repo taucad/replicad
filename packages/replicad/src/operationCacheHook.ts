@@ -467,7 +467,10 @@ export function _userCallback<T>(fn: () => T): T {
  * @ignore
  */
 export function _runOperation<T>(
-  request: Omit<OperationRequest<T>, "compute" | "freshState" | "consume" | "resolved"> & {
+  request: Omit<
+    OperationRequest<T>,
+    "compute" | "freshState" | "consume" | "resolved"
+  > & {
     resolved?: readonly unknown[];
     compute(): T;
     freshState?: () => readonly unknown[] | undefined;
