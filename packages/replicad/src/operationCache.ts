@@ -7,16 +7,30 @@
  * operation and a callback that performs it, and the cache decides whether to
  * run the callback or return an equivalent value it computed before.
  *
+ * A cache that traces parameters also has `resolve` and `read` (see
+ * {@link OperationCache.resolve}). For such a cache, the members that are not
+ * operations (finder clauses, `Vector`, `Plane`, queries) and the unrouted
+ * free functions resolve their arguments too, and evaluated-geometry reads
+ * report their values.
+ *
  * With no cache installed nothing here runs: the prototypes hold their
  * original members (routing is installed by `setOperationCache` and removed
- * when the cache is), and an exported free function reads one module variable
- * before calling its implementation with the same arguments.
+ * when the cache is), and an exported free function or routed constructor
+ * reads one module variable before calling its implementation with the same
+ * arguments.
  */
 import type { TopoDS_Shape } from "replicad-opencascadejs";
 import {
+  _holdsNumber,
+  _isModelled,
+  _isTracingCache,
+  _libraryCall,
+  _readValue,
+  _resolveArgs,
   _runOperation,
   _setActiveOperationCache,
   _topLevelCache,
+  _tracingUserCall,
   bypassOperationCache,
   elementOrdinals,
   getOperationCache,
@@ -29,7 +43,7 @@ import {
   type ClassEffects,
   type FunctionEffects,
 } from "./operationEffects";
-import { Shape } from "./shapes";
+import { Shape, isShape3D, isWire } from "./shapes";
 import { Finder } from "./finders/definitions";
 import { EdgeFinder } from "./finders/edgeFinder";
 import { FaceFinder } from "./finders/faceFinder";
@@ -44,15 +58,74 @@ import * as cannedBlueprints from "./blueprints/cannedBlueprints";
 import * as boolean2D from "./blueprints/boolean2D";
 import * as booleanOperations from "./blueprints/booleanOperations";
 import { makeProjectedEdges } from "./projection/makeProjectedEdges";
+import * as geom from "./geom";
+import * as geomHelpers from "./geomHelpers";
+import * as findersModule from "./finders";
+import * as measureShape from "./measureShape";
+import { isProjectionPlane, lookFromPlane } from "./projection/ProjectionCamera";
+import { axis2d } from "./lib2d";
+import { organiseBlueprints } from "./blueprints";
+import { createAssembly, exportSTEP } from "./export/assemblyExporter";
 
 type Restore = () => void;
 let restores: Restore[] = [];
+/** What is installed on the prototypes: nothing, routing, or routing and tracing. */
+let installed: "routing" | "tracing" | undefined;
 
 const deleteReceiver = (receiver: { delete(): void }): void =>
   receiver.delete();
 
-const instrumentClass = (definition: ClassEffects): void => {
-  if (!definition.routed) return;
+/**
+ * Evaluated-geometry queries, by member name, whose results user code
+ * receives through `OperationCache.read`: methods and getters of shapes,
+ * bounding boxes, curves, physical properties and distance queries. With the
+ * four `measure*` functions they are the reads a tracer sees. `repr` is not
+ * one: it returns a string.
+ */
+export const GEOMETRY_READS: ReadonlySet<string> = new Set(
+  (
+    "boundingBox center normalAt pointOnSurface uvCoordinates UVBounds " +
+    "startPoint endPoint pointAt tangentAt bounds width height depth volume " +
+    "area centerOfMass length firstPoint lastPoint distanceBetween distanceTo"
+  ).split(" ")
+);
+
+/**
+ * What a member or function that is not an operation hands back to user code
+ * under the closure rule: a geometry read (`listed`), or any result holding a
+ * number, goes through `read`.
+ */
+const closeRead = (
+  op: string,
+  receiver: object | undefined,
+  value: unknown,
+  listed: boolean
+): unknown =>
+  listed || _holdsNumber(value) ? _readValue(op, receiver, value) : value;
+
+/**
+ * A member that is not an operation, for a tracing cache: called from user
+ * code, it resolves its arguments, runs the implementation as library code,
+ * and reports its result through `read` when it is a geometry read or holds
+ * a number (the closure rule), unless the tracer models the member.
+ */
+const userMember = (
+  op: string,
+  original: (...args: unknown[]) => unknown,
+  reads: boolean
+) =>
+  function (this: object, ...args: unknown[]): unknown {
+    if (!_tracingUserCall()) return original.apply(this, args);
+    if (_isModelled(op)) return _libraryCall(() => original.apply(this, args));
+    const resolved = _resolveArgs(op, args) as unknown[];
+    const value = _libraryCall(() => original.apply(this, resolved));
+    return closeRead(op, this, value, reads);
+  };
+
+const instrumentClass = (definition: ClassEffects, tracing: boolean): void => {
+  // Described classes are instrumented only for a tracing cache, to resolve
+  // arguments and report geometry reads.
+  if (!definition.routed && !tracing) return;
   const prototype = definition.target.prototype as Record<string, unknown>;
   const unrouted = new Set(definition.unrouted ?? []);
 
@@ -65,12 +138,17 @@ const instrumentClass = (definition: ClassEffects): void => {
   for (const key of Object.getOwnPropertyNames(prototype)) {
     if (key === "constructor" || key.startsWith("_")) continue;
     const descriptor = Object.getOwnPropertyDescriptor(prototype, key)!;
+    const op = `${definition.op}.${key}`;
+    const reads = GEOMETRY_READS.has(key);
 
     if (typeof descriptor.value === "function") {
-      if (unrouted.has(key)) continue;
       const original = descriptor.value as (...args: unknown[]) => unknown;
+      if (unrouted.has(key) || !definition.routed) {
+        if (tracing)
+          replace(key, { ...descriptor, value: userMember(op, original, reads) });
+        continue;
+      }
       const effect = definition.members[key];
-      const op = `${definition.op}.${key}`;
       const finderArgs = definition.finderArgs?.[key];
       const deterministicErrors =
         definition.deterministicErrors?.includes(key) || undefined;
@@ -81,17 +159,22 @@ const instrumentClass = (definition: ClassEffects): void => {
           : undefined;
       const freshState = definition.freshState;
       const routed = function (this: object, ...args: unknown[]): unknown {
-        return _runOperation({
+        // Traced scalars become plain values here, before `compute` closes
+        // over them: the implementation sees what an untraced build sees.
+        const resolved = _resolveArgs(op, args) as unknown[];
+        const value = _runOperation({
           op,
           effect,
           receiver: this,
           args,
+          resolved,
           finderArgs,
           deterministicErrors,
           freshState: freshState && (() => freshState(this)),
-          compute: () => original.apply(this, args),
-          consume: consumeMember && (() => consumeMember(this, args)),
+          compute: () => original.apply(this, resolved),
+          consume: consumeMember && (() => consumeMember(this, resolved)),
         });
+        return reads ? _readValue(op, this, value) : value;
       };
       replace(key, { ...descriptor, value: routed });
       continue;
@@ -118,12 +201,12 @@ const instrumentClass = (definition: ClassEffects): void => {
       changed = true;
     } else if (get && definition.routedGetters?.includes(key)) {
       const getter = get;
-      const op = `get:${definition.op}.${key}`;
+      const getOp = `get:${op}`;
       const effect = definition.members[key];
       const consumeGetter = definition.consume?.[key];
       get = function (this: object): unknown {
         return _runOperation({
-          op,
+          op: getOp,
           effect,
           receiver: this,
           args: [],
@@ -133,18 +216,41 @@ const instrumentClass = (definition: ClassEffects): void => {
       };
       changed = true;
     }
-    if (set && !unrouted.has(`set:${key}`)) {
+    if (get && tracing) {
+      // Every getter user code reads runs as library code; a geometry read,
+      // or any value holding a number, reports it (the closure rule).
+      const getter = get;
+      const getOp = `get:${op}`;
+      get = function (this: object): unknown {
+        if (!_tracingUserCall()) return getter.call(this);
+        const value = _libraryCall(() => getter.call(this));
+        return _isModelled(getOp) ? value : closeRead(getOp, this, value, reads);
+      };
+      changed = true;
+    }
+    if (set && definition.routed && !unrouted.has(`set:${key}`)) {
       // A setter changes its receiver: route it so its identity advances.
       const setter = set;
-      const op = `set:${definition.op}.${key}`;
+      const setOp = `set:${op}`;
       set = function (this: object, value: unknown): void {
+        const resolved = _resolveArgs(setOp, [value]);
         _runOperation({
-          op,
+          op: setOp,
           effect: "mutates",
           receiver: this,
           args: [value],
-          compute: () => setter.call(this, value),
+          resolved,
+          compute: () => setter.call(this, resolved[0]),
         });
+      };
+      changed = true;
+    } else if (set && tracing) {
+      const setter = set;
+      const setOp = `set:${op}`;
+      set = function (this: object, value: unknown): void {
+        if (!_tracingUserCall()) return setter.call(this, value);
+        const [resolved] = _resolveArgs(setOp, [value]);
+        _libraryCall(() => setter.call(this, resolved));
       };
       changed = true;
     }
@@ -193,6 +299,9 @@ const instrumentFinders = (): void => {
  * Routing is installed on the prototypes of the routed classes when a cache
  * is installed and removed when it is: with no cache, every member is the
  * original function. Replacing one cache with another keeps the routing.
+ * Whether a cache traces (has `resolve` or `read`) is read when it is
+ * installed; replacing a cache with one that differs in this reinstalls the
+ * routing.
  */
 export function setOperationCache(
   cache: OperationCache | undefined
@@ -200,20 +309,30 @@ export function setOperationCache(
   const previous = getOperationCache();
   // Throws while an operation runs, before anything is changed.
   _setActiveOperationCache(previous);
-  if (cache && !previous) {
-    classEffects().forEach(instrumentClass);
-    instrumentFinders();
-  } else if (!cache && previous) {
+  const wanted = cache
+    ? _isTracingCache(cache)
+      ? "tracing"
+      : "routing"
+    : undefined;
+  if (wanted !== installed) {
     restores.reverse().forEach((restore) => restore());
     restores = [];
+    if (wanted) {
+      const tracing = wanted === "tracing";
+      classEffects().forEach((definition) =>
+        instrumentClass(definition, tracing)
+      );
+      instrumentFinders();
+    }
+    installed = wanted;
   }
   _setActiveOperationCache(cache);
   return previous;
 }
 
 // ---------------------------------------------------------------------------
-// Exported free functions. index.ts exports these under the original names;
-// library-internal callers keep calling the implementations.
+// Exported free functions and constructors. index.ts exports these under the
+// original names; library-internal callers keep calling the implementations.
 // ---------------------------------------------------------------------------
 
 /** @ignore Exported for tests. */
@@ -230,14 +349,16 @@ export const routeFunction = <F extends (...args: any[]) => any>(
     if (!getOperationCache()) return original.apply(this, arguments as any);
     // eslint-disable-next-line prefer-rest-params
     const args = Array.prototype.slice.call(arguments) as Parameters<F>;
+    const resolved = _resolveArgs(op, args) as Parameters<F>;
     return _runOperation({
       op,
       effect,
       receiver: undefined,
       args,
+      resolved,
       returnsBuilder,
-      compute: () => original(...args),
-      consume: consume && (() => consume(args)),
+      compute: () => original(...resolved),
+      consume: consume && (() => consume(resolved)),
     });
   };
   // Keep the implementation's name and arity.
@@ -245,6 +366,62 @@ export const routeFunction = <F extends (...args: any[]) => any>(
   Object.defineProperty(routed, "length", { value: original.length });
   return routed as F;
 };
+
+/**
+ * A free function that is not an operation, for a tracing cache: called from
+ * user code, it resolves its arguments, runs as library code and reports its
+ * result through `read` when `reads` (a geometry measurement) or when the
+ * result holds a number (the closure rule), unless the tracer models it.
+ * Otherwise it calls the implementation with the same arguments.
+ *
+ * @ignore Exported for tests.
+ */
+export const traceFunction = <F extends (...args: any[]) => any>(
+  op: string,
+  original: F,
+  reads = false
+): F => {
+  const traced = function (this: unknown): ReturnType<F> {
+    // eslint-disable-next-line prefer-rest-params
+    if (!_tracingUserCall()) return original.apply(this, arguments as any);
+    // eslint-disable-next-line prefer-rest-params
+    const args = Array.prototype.slice.call(arguments);
+    if (_isModelled(op)) return _libraryCall(() => original.apply(this, args));
+    const resolved = _resolveArgs(op, args) as unknown[];
+    const value = _libraryCall(() => original.apply(this, resolved));
+    return closeRead(op, undefined, value, reads) as ReturnType<F>;
+  };
+  Object.defineProperty(traced, "name", { value: original.name || op });
+  Object.defineProperty(traced, "length", { value: original.length });
+  return traced as F;
+};
+
+/**
+ * Routes a constructor for a tracing cache: `new <op>(...)` from user code
+ * resolves its arguments (site `new <op>`) and runs the constructor body as
+ * library code, so the library's own member calls in it are neither reported
+ * through `read` nor fed opaque values. index.ts exports every public class
+ * through it under the class's name. `instanceof`, statics, `prototype` and
+ * subclassing are those of the class: the proxy only traps construction, and
+ * an instance's `constructor` is the class. With no tracing cache it
+ * constructs with the same arguments.
+ *
+ * @ignore Exported for tests.
+ */
+export const routeConstructor = <C extends abstract new (...args: any) => any>(
+  op: string,
+  target: C
+): C =>
+  new Proxy(target, {
+    construct(constructor, args, newTarget) {
+      if (!_tracingUserCall())
+        return Reflect.construct(constructor, args, newTarget);
+      const resolved = _resolveArgs(`new ${op}`, args) as unknown[];
+      return _libraryCall(() =>
+        Reflect.construct(constructor, resolved, newTarget)
+      );
+    },
+  });
 
 const implementations = {
   ...shapeHelpers,
@@ -271,3 +448,85 @@ export const routedFunctions = Object.fromEntries(
     return [name, routeFunction(name, implementation, functionEffects[name])];
   })
 ) as unknown as { [K in RoutedName]: (typeof implementations)[K] };
+
+/**
+ * Unrouted free functions that take user values, for a tracing cache (see
+ * {@link traceFunction}); `reads` are evaluated-geometry measurements.
+ *
+ * Not listed: raw OpenCascade handles (`cast`, `downcast`, `iterTopo`,
+ * `shapeType`), configuration and memory helpers and the seam itself.
+ *
+ * `polysideInnerRadius` is a pure numeric helper. Under the closure rule it
+ * resolves its arguments and reports its result through `read`, so the
+ * dependency is never lost silently; a tracer that models it declares it
+ * modelled, and the helper then runs with the scalars user code passed.
+ */
+const tracedImplementations = {
+  asDir: geom.asDir,
+  asPnt: geom.asPnt,
+  makeAx1: geom.makeAx1,
+  makeAx2: geom.makeAx2,
+  makeAx3: geom.makeAx3,
+  makeDirVector: geom.makeDirVector,
+  makePln: geom.makePln,
+  createNamedPlane: geom.createNamedPlane,
+  resolveDirection: geom.resolveDirection,
+  isPoint: geom.isPoint,
+  makePlane: geomHelpers.makePlane,
+  makePlaneFromFace: geomHelpers.makePlaneFromFace,
+  translate: geomHelpers.translate,
+  rotate: geomHelpers.rotate,
+  mirror: geomHelpers.mirror,
+  scale: geomHelpers.scale,
+  getSingleFace: findersModule.getSingleFace,
+  combineFinderFilters: findersModule.combineFinderFilters,
+  atShapeExtremum: findersModule.atShapeExtremum,
+  topMost: findersModule.topMost,
+  bottomMost: findersModule.bottomMost,
+  leftMost: findersModule.leftMost,
+  rightMost: findersModule.rightMost,
+  frontMost: findersModule.frontMost,
+  backMost: findersModule.backMost,
+  lookFromPlane,
+  isProjectionPlane,
+  axis2d,
+  organiseBlueprints,
+  polysideInnerRadius: cannedSketches.polysideInnerRadius,
+  isShape3D,
+  isWire,
+  measureShapeLinearProperties: measureShape.measureShapeLinearProperties,
+  measureShapeSurfaceProperties: measureShape.measureShapeSurfaceProperties,
+  measureShapeVolumeProperties: measureShape.measureShapeVolumeProperties,
+  exportSTEP,
+  createAssembly,
+};
+
+const readImplementations = {
+  measureVolume: measureShape.measureVolume,
+  measureArea: measureShape.measureArea,
+  measureLength: measureShape.measureLength,
+  measureDistanceBetween: measureShape.measureDistanceBetween,
+};
+
+const traced = Object.fromEntries(
+  Object.entries(tracedImplementations).map(([name, implementation]) => [
+    name,
+    traceFunction(name, implementation as (...args: any[]) => any),
+  ])
+) as unknown as typeof tracedImplementations;
+
+/** @ignore Unrouted free functions that resolve for a tracing cache, exported by index.ts. */
+export const tracedFunctions = {
+  ...traced,
+  // An alias of `resolveDirection`, and the same export.
+  makeDirection: traced.resolveDirection as typeof geom.makeDirection,
+  ...(Object.fromEntries(
+    Object.entries(readImplementations).map(([name, implementation]) => [
+      name,
+      traceFunction(name, implementation as (...args: any[]) => any, true),
+    ])
+  ) as unknown as typeof readImplementations),
+};
+
+/** @ignore Names of the free functions that report through `read`. */
+export const READ_FUNCTION_NAMES = Object.keys(readImplementations);

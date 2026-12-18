@@ -264,8 +264,10 @@ export default class Sketch implements SketchInterface {
     const xDir = r(r(normal.cross(this.defaultDirection)).multiply(-1));
 
     const stepWanted = _stepWanted();
-    const makeSketch = () =>
-      sketchOnPlane(r(new Plane(startPoint, xDir, normal)), startPoint);
+    // The plane is library work, built before the factory runs: only the
+    // factory's own calls are user calls (a tracer sees no read from here).
+    const plane = r(new Plane(startPoint, xDir, normal));
+    const makeSketch = () => sketchOnPlane(plane, startPoint);
     // The factory is user code: what it calls is routed as user calls. The
     // sweep consumes the sketch it returns.
     const sketch = r(stepWanted ? _userCallback(makeSketch) : makeSketch());

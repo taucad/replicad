@@ -2,6 +2,8 @@ import { describe, expect, test } from "vitest";
 import { drawCircle, drawRoundedRectangle, makeBaseBox } from "../src/index";
 import {
   decodeNativeFaceTablePart,
+  extractFaceTableV1Bytes,
+  nativeFaceTableVersion,
   encodeFaceTable,
   extractFaceTablePart,
   FACE_TABLE_LAYOUT,
@@ -259,6 +261,43 @@ describe("native face-table extractor", () => {
     expect(header.json.parts[0].name).toBe("plate");
     // Deterministic: a second extraction gives the same bytes.
     expect(faceTable(shape, { name: "plate" })).toEqual(table);
+    shape.delete();
+  });
+});
+
+// The TFN2 part buffer is decoded by Tau's @taucad/occt-core (its layout is
+// docs/tfn2.md in replicad-opencascadejs); this package only returns it.
+describe("face table version 1 part buffers (TFN2)", () => {
+  test("nativeFaceTableVersion names the buffer family; the version 0 decoder refuses TFN2", () => {
+    const v1 = new Uint8Array(384);
+    new DataView(v1.buffer).setUint32(0, 0x324e4654, true);
+    new DataView(v1.buffer).setUint32(4, 3, true);
+    expect(nativeFaceTableVersion(v1)).toBe(1);
+    expect(() => decodeNativeFaceTablePart(v1)).toThrow(/TFN2/);
+    const v0 = new Uint8Array(256);
+    new DataView(v0.buffer).setUint32(0, 0x314e4654, true);
+    expect(nativeFaceTableVersion(v0)).toBe(0);
+    expect(nativeFaceTableVersion(new Uint8Array(2))).toBeUndefined();
+    expect(nativeFaceTableVersion(new Uint8Array(8))).toBeUndefined();
+  });
+
+  test("extractFaceTableV1Bytes names the version a build writes", (context) => {
+    if (!hasFaceTableExtractor()) context.skip();
+    const shape = makeBaseBox(10, 20, 30);
+    let bytes: Uint8Array | undefined;
+    try {
+      bytes = extractFaceTableV1Bytes(shape, { material: 2 });
+    } catch (error) {
+      // This package's in-repo build writes version 0.
+      expect(String(error)).toMatch(/version 0 \(TFN1\)/);
+    }
+    if (bytes) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      expect(view.getUint32(0, true)).toBe(0x324e4654);
+      expect(view.getUint32(4, true)).toBe(3);
+      expect(view.getUint32(36 * 4, true)).toBe(6); // faces
+      expect(view.getUint32(51 * 4, true)).toBe(2); // material
+    }
     shape.delete();
   });
 });

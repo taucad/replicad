@@ -6,14 +6,23 @@ import { unwrapShape, type ShapeInput } from "./shapeInput.js";
  * as one binary buffer, for renderers that draw BRep faces without a mesh.
  *
  * The native extractor (`ReplicadFaceTableExtractor`, in
- * `replicad-opencascadejs`) writes every per-part section in one call. This
- * module copies it out of the WASM heap and assembles the `TFT0` table: a
- * 16-byte prefix, a JSON header and the sections. The layout is the face table
- * of Tau's BRep field-rendering blueprint (Appendix A as amended by its S2 and
- * S6 spikes).
+ * `replicad-opencascadejs`) writes every per-part section in one call. Two
+ * buffer versions exist:
+ *
+ * - `TFN2` (face table version 1, `tau.face-table/1`): the version 1 record
+ *   layouts with their 64-bit shadows. {@link extractFaceTableV1Bytes}
+ *   returns the buffer as the extractor wrote it; its layout is
+ *   `docs/tfn2.md` in `replicad-opencascadejs`, and its one decoder is
+ *   Tau's `@taucad/occt-core`. This module neither decodes it nor writes a
+ *   version 1 container.
+ * - `TFN1` (version 0, built by `replicad-opencascadejs` 1.2.1-taulabs.2 and
+ *   earlier): {@link extractFaceTablePart} reads it and
+ *   {@link encodeFaceTable} assembles the `TFT0` table (prefix, JSON header,
+ *   sections; Appendix A of Tau's BRep field-rendering blueprint as amended
+ *   by its S2 and S6 spikes).
  *
  * Builds of `replicad-opencascadejs` without the extractor still load: check
- * {@link hasFaceTableExtractor} before calling {@link extractFaceTablePart}.
+ * {@link hasFaceTableExtractor}, then {@link nativeFaceTableVersion}.
  */
 
 export interface FaceTableOptions {
@@ -99,6 +108,56 @@ export function hasFaceTableExtractor(): boolean {
 }
 
 const NATIVE_MAGIC = 0x314e4654; // 'TFN1'
+const NATIVE_V1_MAGIC = 0x324e4654; // 'TFN2'
+
+const callExtractor = <T>(
+  shapeInput: ShapeInput,
+  tolerance: number,
+  angularTolerance: number,
+  index: number,
+  decode: (bytes: Uint8Array) => T
+): T => {
+  const extractor = nativeExtractor();
+  if (!extractor)
+    throw new Error(
+      "This replicad-opencascadejs build has no ReplicadFaceTableExtractor"
+    );
+  const oc = getOC();
+  const raw = extractor.extract(
+    unwrapShape(shapeInput),
+    tolerance,
+    angularTolerance,
+    index
+  );
+  try {
+    // Fresh view after extract(), which may have grown the memory. A copy, so
+    // a later memory.grow() cannot detach it.
+    const start = raw.getBytesPtr() >>> 0;
+    const bytes = new Uint8Array(oc.wasmMemory.buffer).slice(
+      start,
+      start + raw.getBytesSize()
+    );
+    return decode(bytes);
+  } finally {
+    raw.delete();
+  }
+};
+
+/**
+ * The face table version the native part buffer `bytes` carries: 0 for
+ * `TFN1`, 1 for `TFN2`, undefined for anything else.
+ *
+ * @category Shape Export
+ */
+export function nativeFaceTableVersion(bytes: Uint8Array): 0 | 1 | undefined {
+  if (bytes.byteLength < 4) return undefined;
+  const magic = new DataView(
+    bytes.buffer,
+    bytes.byteOffset,
+    bytes.byteLength
+  ).getUint32(0, true);
+  return magic === NATIVE_MAGIC ? 0 : magic === NATIVE_V1_MAGIC ? 1 : undefined;
+}
 const NATIVE_HEADER_BYTES = 256;
 const NATIVE_MAX_SECTIONS = 10; // the directory runs from byte 16 to the counts at byte 96
 const FACE_RECORD_BYTES = 16 * 4;
@@ -111,6 +170,10 @@ export function decodeNativeFaceTablePart(bytes: Uint8Array): FaceTablePart {
   if (bytes.byteLength < NATIVE_HEADER_BYTES)
     throw new Error("Truncated native face-table part buffer");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0, true) === NATIVE_V1_MAGIC)
+    throw new Error(
+      "A face table version 1 part buffer (TFN2): it is not a version 0 part"
+    );
   if (view.getUint32(0, true) !== NATIVE_MAGIC)
     throw new Error("Not a native face-table part buffer");
   if (view.getUint32(4, true) !== 1)
@@ -194,30 +257,66 @@ export function extractFaceTablePart(
   shapeInput: ShapeInput,
   { tolerance = 1e-3, angularTolerance = 0.1, partIndex = 0 }: FaceTableOptions = {}
 ): FaceTablePart {
-  const extractor = nativeExtractor();
-  if (!extractor)
-    throw new Error(
-      "This replicad-opencascadejs build has no ReplicadFaceTableExtractor"
-    );
-  const oc = getOC();
-  const raw = extractor.extract(
-    unwrapShape(shapeInput),
+  return callExtractor(
+    shapeInput,
     tolerance,
     angularTolerance,
-    partIndex
+    partIndex,
+    decodeNativeFaceTablePart
   );
-  try {
-    // Fresh view after extract(), which may have grown the memory. A copy, so
-    // a later memory.grow() cannot detach it.
-    const start = raw.getBytesPtr() >>> 0;
-    const bytes = new Uint8Array(oc.wasmMemory.buffer).slice(
-      start,
-      start + raw.getBytesSize()
-    );
-    return decodeNativeFaceTablePart(bytes);
-  } finally {
-    raw.delete();
-  }
+}
+
+/** The `TFN2` buffer version (header word 1) this release returns. */
+const NATIVE_V1_BUFFER_VERSION = 3;
+
+/**
+ * Extracts one part of a face table version 1 from a shape, in one WASM call,
+ * and returns the native extractor's `TFN2` part buffer (a copy) unparsed:
+ * the version 1 sections with their 64-bit shadows, a per-face info section
+ * and the diagnostics. Needs a `replicad-opencascadejs` build whose
+ * extractor writes `TFN2` buffer version 3 (1.2.1-taulabs.3 or later on its
+ * native-extensions line); only the magic and the buffer version are
+ * checked here. The layout is `docs/tfn2.md` in `replicad-opencascadejs`;
+ * Tau's `@taucad/occt-core` decodes it.
+ *
+ * Face and edge ordinals follow the native mesh extractors, so the buffer's
+ * face ids equal `mesh(shape).faceGroups[i].faceId` and its edge ids
+ * `meshEdges(shape).edgeGroups[i].edgeId` when every face meshes.
+ *
+ * @category Shape Export
+ */
+export function extractFaceTableV1Bytes(
+  shapeInput: ShapeInput,
+  {
+    tolerance = 1e-3,
+    angularTolerance = 0.1,
+    material = 0,
+  }: Omit<FaceTableOptions, "partIndex"> & {
+    /** Written into every face record as its material index. */
+    material?: number;
+  } = {}
+): Uint8Array {
+  return callExtractor(
+    shapeInput,
+    tolerance,
+    angularTolerance,
+    material,
+    (bytes) => {
+      if (nativeFaceTableVersion(bytes) !== 1)
+        throw new Error(
+          "This replicad-opencascadejs build writes face table version 0 (TFN1); use extractFaceTablePart"
+        );
+      const version =
+        bytes.byteLength >= 8
+          ? new DataView(bytes.buffer, bytes.byteOffset, 8).getUint32(4, true)
+          : undefined;
+      if (version !== NATIVE_V1_BUFFER_VERSION)
+        throw new Error(
+          `Unsupported TFN2 buffer version ${version}; this release reads version ${NATIVE_V1_BUFFER_VERSION}`
+        );
+      return bytes;
+    }
+  );
 }
 
 export interface FaceTableInputPart {

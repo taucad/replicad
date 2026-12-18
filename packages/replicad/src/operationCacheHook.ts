@@ -48,6 +48,12 @@ export interface OperationRequest<T> {
    */
   readonly args: readonly unknown[];
   /**
+   * The arguments as `compute` runs with them: each one passed through
+   * {@link OperationCache.resolve}, with its callbacks wrapped. `args` itself
+   * when the cache has neither `resolve` nor `read`, or when nothing changed.
+   */
+  readonly resolved: readonly unknown[];
+  /**
    * Positions of finder arguments among `args`: a finder callback
    * (`(finder, shape) => finder`), or for some operations a finder or a face.
    */
@@ -120,10 +126,277 @@ export interface OperationCache {
     elements: readonly object[],
     ordinals: () => readonly number[] | undefined
   ): void;
+  /**
+   * Optional, for a host that traces parameters: turns one value as user
+   * code passed it (a number, or a traced scalar the host built, possibly
+   * inside arrays or plain objects) into the plain value the implementation
+   * runs with. A tracer returns anything it does not recognise unchanged.
+   *
+   * Called for every argument of every routed operation, routed constructor
+   * (`new Sketcher`, `new Sketch`, `new CompoundSketch`, `new Vector`,
+   * `new Plane`), setter, member that is not an operation (finder clauses,
+   * `Vector`, `Plane`, `Transformation`, queries) and unrouted free function
+   * that user code calls, and for every value a user callback returns to the
+   * library (`drawParametricFunction`, `sketchParametricFunction`, fillet and
+   * chamfer radius functions, finder `when` predicates). User code includes
+   * the body of a callback the library calls (a finder function, a sweep
+   * factory). Never called for a call the library makes itself.
+   *
+   * After `resolve`, a function argument (or a function inside an array or
+   * plain object argument) is wrapped so that the calls it makes when the
+   * library invokes it count as user calls.
+   *
+   * With neither `resolve` nor `read`, no argument is inspected, copied or
+   * wrapped.
+   */
+  resolve?(value: unknown, site: ResolveSite): unknown;
+  /**
+   * Optional, for a host that traces parameters: a value user code read from
+   * evaluated geometry (bounding boxes, measurements, curve and face point
+   * queries, `UVBounds`, lengths, areas, volumes, distances). The return
+   * value is handed to user code in its place, so a tracer can return an
+   * opaque scalar. `op` is `Class.member`, `get:Class.member` or the
+   * exported function name. Never called for a read the library makes
+   * itself.
+   *
+   * Closure rule: besides the evaluated-geometry queries above, every member
+   * or free function that is not an operation and returns a number to user
+   * code (itself, or inside arrays and plain objects, three levels deep)
+   * reports its result here: `Vector.x`, `get:Plane.origin`'s components
+   * through `get:Vector.x`, `polysideInnerRadius`. Reads are defined by
+   * exclusion: the only members that do not report are those the tracer
+   * declares modelled ({@link OperationCache.modelled}).
+   */
+  read?(op: string, receiver: object | undefined, value: unknown): unknown;
+  /**
+   * Optional, for a host that traces parameters: whether the tracer models
+   * the member or free function `op` (same names as `read`'s) itself. For a
+   * modelled call from user code the seam neither resolves the arguments
+   * nor reports the result: the implementation runs, as library code, with
+   * the values user code passed, and the tracer answers for it (for
+   * example by replacing the export, or by its scalars' own arithmetic).
+   * Only a member or function that is not an operation can be modelled.
+   */
+  modelled?(op: string): boolean;
+}
+
+/** Where `OperationCache.resolve` is called. */
+export interface ResolveSite {
+  /**
+   * `Class.member`, `set:Class.member`, `new Class`, the exported function
+   * name, or `callback:<op>` for a value a user callback returned.
+   */
+  readonly op: string;
+  /** Argument position; `-1` for a callback's return value. */
+  readonly index: number;
 }
 
 let activeCache: OperationCache | undefined;
 let depth = 0;
+/**
+ * Resolution and reads apply to user code only: code that runs at
+ * `userDepth` (0, or the depth at which the library invoked a user
+ * callback) while no call from user code to a member or function that is
+ * not an operation is running (`quiet`). Neither counter changes how
+ * operations are routed.
+ */
+let userDepth = 0;
+let quiet = 0;
+
+/** Whether `cache` traces parameters (has `resolve` or `read`). */
+export const _isTracingCache = (
+  cache: OperationCache | undefined
+): cache is OperationCache =>
+  cache !== undefined &&
+  (cache.resolve !== undefined || cache.read !== undefined);
+
+/**
+ * Whether the installed cache traces and the current call comes from user
+ * code.
+ *
+ * @ignore Used by operationCache.ts.
+ */
+export function _tracingUserCall(): boolean {
+  return _isTracingCache(activeCache) && depth === userDepth && quiet === 0;
+}
+
+/**
+ * Runs the library code of a call that user code made to a member or
+ * function that is not an operation: the calls it makes are not user calls.
+ *
+ * @ignore Used by operationCache.ts.
+ */
+export function _libraryCall<T>(fn: () => T): T {
+  quiet += 1;
+  try {
+    return fn();
+  } finally {
+    quiet -= 1;
+  }
+}
+
+/** Runs a user callback that the library invoked: its calls are user calls. */
+const asUserCode = <T>(fn: () => T): T => {
+  const savedUserDepth = userDepth;
+  const savedQuiet = quiet;
+  userDepth = depth;
+  quiet = 0;
+  try {
+    return fn();
+  } finally {
+    userDepth = savedUserDepth;
+    quiet = savedQuiet;
+  }
+};
+
+// eslint-disable-next-line @typescript-eslint/ban-types
+const scopedCallbacks = new WeakMap<Function, Function>();
+const isPlainObject = (value: object): boolean => {
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
+
+/**
+ * Wraps the functions in `value` (itself, or inside arrays and plain
+ * objects, three levels deep) so that the library's calls to them run as
+ * user code. Returns `value` itself when it holds no function.
+ */
+const scopeCallbacks = (value: unknown, level = 0): unknown => {
+  if (typeof value === "function") {
+    const known = scopedCallbacks.get(value);
+    if (known) return known;
+    const callback = value as (...args: unknown[]) => unknown;
+    const scoped = function (this: unknown, ...args: unknown[]): unknown {
+      return asUserCode(() => callback.apply(this, args));
+    };
+    Object.defineProperty(scoped, "name", { value: callback.name });
+    Object.defineProperty(scoped, "length", { value: callback.length });
+    scopedCallbacks.set(value, scoped);
+    scopedCallbacks.set(scoped, scoped);
+    return scoped;
+  }
+  if (level >= 3 || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map((item) => {
+      const scoped = scopeCallbacks(item, level + 1);
+      if (scoped !== item) changed = true;
+      return scoped;
+    });
+    return changed ? out : value;
+  }
+  if (!isPlainObject(value)) return value;
+  let out: Record<string, unknown> | undefined;
+  for (const [key, item] of Object.entries(value)) {
+    const scoped = scopeCallbacks(item, level + 1);
+    if (scoped !== item) {
+      out ??= { ...(value as Record<string, unknown>) };
+      out[key] = scoped;
+    }
+  }
+  return out ?? value;
+};
+
+/**
+ * Resolves the arguments of a call from user code through the installed
+ * cache's `resolve`, and scopes the callbacks among them (see
+ * {@link OperationCache.resolve}). Returns `args` itself when the cache does
+ * not trace, when the call does not come from user code, or when nothing
+ * changed.
+ *
+ * @ignore Used by operationCache.ts.
+ */
+export function _resolveArgs(
+  op: string,
+  args: readonly unknown[]
+): readonly unknown[] {
+  const cache = activeCache;
+  if (!_isTracingCache(cache) || depth !== userDepth || quiet !== 0)
+    return args;
+  let changed = false;
+  const out = args.map((value, index) => {
+    const plain = scopeCallbacks(
+      cache.resolve ? cache.resolve(value, { op, index }) : value
+    );
+    if (plain !== value) changed = true;
+    return plain;
+  });
+  return changed ? out : args;
+}
+
+/**
+ * Resolves a value a user callback returned to the library. Called where the
+ * library invokes the callback, inside the operation that took it.
+ *
+ * @ignore
+ */
+export function _resolveReturn<T>(op: string, value: T): T {
+  const cache = activeCache;
+  return cache?.resolve
+    ? (scopeCallbacks(
+        cache.resolve(value, { op: `callback:${op}`, index: -1 })
+      ) as T)
+    : value;
+}
+
+/**
+ * `callback` itself when the installed cache has no `resolve`, otherwise a
+ * function that calls it and resolves what it returns (see
+ * {@link _resolveReturn}).
+ *
+ * @ignore
+ */
+export function _resolvingCallback<F extends (...args: any[]) => unknown>(
+  op: string,
+  callback: F
+): F {
+  if (!activeCache?.resolve) return callback;
+  return function (this: unknown, ...args: unknown[]): unknown {
+    return _resolveReturn(op, callback.apply(this, args));
+  } as F;
+}
+
+/**
+ * Hands a value user code read from evaluated geometry to the cache's `read`
+ * and returns what user code receives.
+ *
+ * @ignore Used by operationCache.ts.
+ */
+export function _readValue<T>(
+  op: string,
+  receiver: object | undefined,
+  value: T
+): T {
+  const cache = activeCache;
+  return cache?.read && depth === userDepth && quiet === 0
+    ? (cache.read(op, receiver, value) as T)
+    : value;
+}
+
+/**
+ * Whether the installed tracer declares `op` modelled (see
+ * {@link OperationCache.modelled}).
+ *
+ * @ignore Used by operationCache.ts.
+ */
+export function _isModelled(op: string): boolean {
+  return activeCache?.modelled?.(op) === true;
+}
+
+/**
+ * Whether `value` is a number or holds one inside arrays or plain objects,
+ * three levels deep: what the closure rule reports.
+ *
+ * @ignore Used by operationCache.ts.
+ */
+export function _holdsNumber(value: unknown, level = 0): boolean {
+  if (typeof value === "number") return true;
+  if (level >= 3 || value === null || typeof value !== "object") return false;
+  if (Array.isArray(value))
+    return value.some((item) => _holdsNumber(item, level + 1));
+  if (!isPlainObject(value)) return false;
+  return Object.values(value).some((item) => _holdsNumber(item, level + 1));
+}
 
 /** @ignore Used by operationCache.ts. */
 export function _setActiveOperationCache(
@@ -173,11 +446,17 @@ export function bypassOperationCache<T>(fn: () => T): T {
  */
 export function _userCallback<T>(fn: () => T): T {
   const saved = depth;
+  const savedUserDepth = userDepth;
+  const savedQuiet = quiet;
   depth = 0;
+  userDepth = 0;
+  quiet = 0;
   try {
     return fn();
   } finally {
     depth = saved;
+    userDepth = savedUserDepth;
+    quiet = savedQuiet;
   }
 }
 
@@ -188,7 +467,11 @@ export function _userCallback<T>(fn: () => T): T {
  * @ignore
  */
 export function _runOperation<T>(
-  request: Omit<OperationRequest<T>, "compute" | "freshState" | "consume"> & {
+  request: Omit<
+    OperationRequest<T>,
+    "compute" | "freshState" | "consume" | "resolved"
+  > & {
+    resolved?: readonly unknown[];
     compute(): T;
     freshState?: () => readonly unknown[] | undefined;
     consume?: () => void;
@@ -200,6 +483,7 @@ export function _runOperation<T>(
   const { compute, freshState, consume } = request;
   return cache.operation({
     ...request,
+    resolved: request.resolved ?? request.args,
     compute: () => bypassOperationCache(compute),
     freshState: freshState && (() => bypassOperationCache(freshState)),
     consume: consume && (() => bypassOperationCache(consume)),
