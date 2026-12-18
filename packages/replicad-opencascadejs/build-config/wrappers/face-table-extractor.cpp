@@ -9,12 +9,15 @@
 // buffer, not a table: the container (prefix, JSON header, word directory,
 // instances, materials, the structure signature) is written by Tau's neutral
 // writer from a part input that `@taucad/occt-core` decodes from this buffer.
+// The interface note, `packages/replicad-opencascadejs/docs/tfn2.md`, states
+// this layout for readers; a layout change bumps header word 1.
 //
 // Buffer layout (little-endian):
 //   bytes 0..255   u32[64]
-//     0 magic 'TFN2' (0x324E4654)   1 buffer version (2)
-//     2 header bytes (384)          3 section count (16)
-//     4..35  {offset, length} in bytes from the buffer start, per section
+//     0 magic 'TFN2' (0x324E4654)   1 buffer version (3)
+//     2 header bytes (384)          3 section count (17)
+//     4..35  {offset, length} in bytes from the buffer start, sections 0 to 15
+//            (section 16's pair is at words 53 and 54)
 //     36 faces  37 loops  38 curves  39 trimPoles  40 surfaceWords
 //     41 edges  42 edgePoints
 //     43 flags: bit 0 closed (every shell is closed, as BRep_Tool::IsClosed
@@ -26,22 +29,34 @@
 //     49 revolution faces written as exact Bezier sets
 //     50 extrusion faces written as exact Bezier sets
 //     51 material index written in every face record (the `extract` argument)
-//     52..63 reserved (0)
+//     52 faces with a fatal failure (a non-zero cause in faceInfo). A
+//        consumer refuses the view with BREP_FACE_UNSUPPORTED when it is not
+//        zero (face-table-v1.md § 14); word 47 also counts benign lines (an
+//        edge polyline, a void box, a refit), so it is not a refusal signal
+//     53, 54 {offset, length} of section 16 (faceInfo)
+//     55..63 reserved (0)
 //   bytes 256..383 f64[16]
-//     0..5 part box (min xyz, max xyz), the union of the face boxes
+//     0..5 part box (min xyz, max xyz), the union of the non-void face boxes
 //     6 tolerance.trimApproximation (mm): largest 3D distance between an
-//       approximated trim and the kernel's pcurve on the surface, 0 when none
+//       approximated trim and the kernel's pcurve on the surface, measured at
+//       15 interior points a piece (parametric distance), 0 when none. A trim
+//       over the 1e-3 mm ceiling is refined once by a fixed factor of 4. A
+//       mapped trim still over it makes its face fitted in the kernel's
+//       parameter; a kernel pcurve approximation still over it is recorded
+//       here as it is
 //     7 tolerance.surfaceFit (mm): largest error of a fitted record, 0 when none
 //     8 internal or external edges skipped   9 slit edges skipped
 //     10 wires skipped                      11 loops kept in explorer order
 //     12 loops dropped on untrimmed faces   13..15 reserved (0)
 //   sections, each starting 8-byte aligned, in this order:
-//     0 faces       u32 words, 16 a face (§ 5.1)
+//     0 faces       u32 words, 16 a face (§ 5.1), words 11 to 15 zero
 //     1 surfaces    u32 words, records of § 6 (kinds 0 to 4 and 7)
 //     2 loops       u32 words, 4 a loop (§ 5.4)
 //     3 curves      u32 words, 8 a curve (§ 5.5, types 0 to 2)
 //     4 trimPoles   f32, 3 a pole, homogeneous (u*w, v*w, w) (§ 5.6)
-//     5 edges       u32 words, 4 an edge (§ 5.8)
+//     5 edges       u32 words, 4 an edge (§ 5.8): faceA, faceB, first point,
+//                   count; faceB is NONE for a free edge and for a seam (an
+//                   edge closed on its one face, BRep_Tool::IsClosed)
 //     6 edgePoints  f32, 3 a point (§ 5.8)
 //     7 faceBoxes   f32, 6 a face: the kernel's box (BRepBndLib), rounded out
 //     8 loopBoxes   f32, 4 a loop: from the written curves, rounded out
@@ -52,6 +67,14 @@
 //     13 trimPoles64 f64 shadow of `trimPoles`
 //     14 faces64    f64 shadow of `faces`
 //     15 diagnostics UTF-8, one line a face or edge that was not written exactly
+//     16 faceInfo   u32, one a face, host-only (never in the table):
+//                   bits 0..3 parameter map (bit 0 u, bit 1 v is the writer's
+//                   patch-linear parameter; 0 the kernel's in both);
+//                   bits 8..11 fatal failure cause: 0 none, 1 no exact or
+//                   fitted record (the face's record is a placeholder identity
+//                   plane), 2 a trim dropped (an edge's pcurve failed), 3 a
+//                   wire dropped (every pcurve of a wire failed);
+//                   bits 16..31 the kernel's surface class (GeomAbs_SurfaceType)
 //
 // Faces are walked in `TopExp_Explorer(FACE)` order and edges in the order of
 // `ReplicadVisitRenderableEdges`, so ordinals equal the mesh view's (§ 8).
@@ -74,9 +97,13 @@
 //     and poles in part space;
 //   - structure-stable trims: every conversion or approximation uses a piece
 //     count fixed by the curve's class and its own knot structure (four arcs a
-//     conic, four cubic pieces a knot span, eight on mapped faces), never by
-//     an error-driven refinement, so the structure stays the same while the
-//     kernel's topology and knot structure do;
+//     conic, four cubic pieces a knot span, eight on mapped faces), times a
+//     fixed factor of 4 only when a trim's measured error exceeds 1e-3 mm,
+//     never an error-driven search, so the structure stays the same while the
+//     kernel's topology and knot structure do and no trim crosses that
+//     ceiling;
+//   - a kernel face of degree above 13 in either direction (a B-spline face,
+//     or the profile of a revolution or extrusion) is fitted (§ 6);
 //   - an untrimmed face (`BRep_Tool::NaturalRestriction`) has no loops;
 //   - flags `fitted` and `approximatedTrims` per face, and `closed` per part,
 //     come from this writer and the kernel; nothing is derived from edges;
@@ -167,7 +194,23 @@ constexpr uint32_t kLoopOuter = 1;
 constexpr int kConicPieces = 4;        // arcs a circle or ellipse, each at most 90 degrees
 constexpr int kSpanPieces = 4;         // cubic pieces a knot span of an approximated trim
 constexpr int kMappedTrimPieces = 8;   // cubic pieces a trim mapped onto a reparameterised face
+constexpr int kTrimRefinement = 4;     // the one fixed step when a trim's error exceeds the ceiling
+constexpr int kTrimSamples = 15;       // interior samples a piece at which a trim's error is measured
+constexpr double kTrimCeilingMm = 1e-3;  // trim error above which the piece count is refined once
+constexpr int kMaxDegree = 13;         // face-table-v1.md § 6: Bezier degree at most 13 a direction
 constexpr double kExactTolerance = 1e-6;
+// faceInfo (section 16), one u32 a face (PA-1 questions 3 and 5):
+//   bits 0..3   parameter map: bit 0 u, bit 1 v is the writer's patch-linear
+//               parameter (0: the kernel's parameter in both directions)
+//   bits 8..11  fatal failure cause (0 none): the face's words are tiled
+//               placeholders, and a consumer refuses the view with
+//               BREP_FACE_UNSUPPORTED (header word 52 counts such faces)
+//   bits 16..31 the kernel's surface class (GeomAbs_SurfaceType)
+constexpr uint32_t kMapU = 1;
+constexpr uint32_t kMapV = 2;
+constexpr uint32_t kFailNoRecord = 1;     // neither exact nor fittable: a placeholder identity plane
+constexpr uint32_t kFailTrimDropped = 2;  // an edge's pcurve failed; its curves are missing from a loop
+constexpr uint32_t kFailWireDropped = 3;  // every pcurve of a wire failed; the loop is missing
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
@@ -250,6 +293,10 @@ struct NoExactPath : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// Thrown when a trim mapped onto a reparameterised face stays above the trim
+// ceiling after its fixed refinement, so the caller fits the face instead.
+struct MappedTrimOverCeiling {};
+
 struct Stats {
   uint32_t bezierPatches = 0;
   uint32_t approximatedCurves = 0;
@@ -264,6 +311,7 @@ struct Stats {
   double skippedWires = 0;
   double unorderedLoops = 0;
   double untrimmedLoopsDropped = 0;
+  uint32_t failedFaces = 0;  // faces with a fatal failure cause in faceInfo (header word 52)
   std::vector<std::string> failures;
 };
 
@@ -399,6 +447,7 @@ inline CurveChain chainOf(const Handle(Adaptor3d_Curve)& curve, double t0, doubl
   } else {
     throw NoExactPath("basis curve has no exact path");
   }
+  if (bs->Degree() > kMaxDegree) throw NoExactPath("profile degree above 13");
   if (bs->IsPeriodic()) bs->SetNotPeriodic();
   if (t0 > bs->FirstParameter() + 1e-12 || t1 < bs->LastParameter() - 1e-12) bs->Segment(t0, t1, 1e-12);
   chain.degree = bs->Degree();
@@ -489,20 +538,36 @@ inline void writeBezierSet(Words& w, const BezierSet& set, Stats& stats) {
 }
 
 // A Geom_BSplineSurface (an owned copy) as rational Bezier patches in the
-// face's own (u, v), segmented to the face's parameter box.
+// face's own (u, v), segmented to the face's parameter box. A degree above 13
+// has no version 1 record, so the face is fitted. A periodic direction is
+// segmented while still periodic, so a box that crosses the seam (beyond the
+// first period) keeps its own parameters; the patches must then cover the
+// face's box, or the face is fitted.
 inline BezierSet bsplinePatches(Handle(Geom_BSplineSurface) bs, const double box[4]) {
-  if (bs->IsUPeriodic()) bs->SetUNotPeriodic();
-  if (bs->IsVPeriodic()) bs->SetVNotPeriodic();
+  if (bs->UDegree() > kMaxDegree || bs->VDegree() > kMaxDegree) throw NoExactPath("surface degree above 13");
   double bu1, bu2, bv1, bv2;
   bs->Bounds(bu1, bu2, bv1, bv2);
-  const double u0 = std::max(box[0], bu1);
-  const double u1 = std::min(box[1], bu2);
-  const double v0 = std::max(box[2], bv1);
-  const double v1 = std::min(box[3], bv2);
+  const bool periodicU = bs->IsUPeriodic(), periodicV = bs->IsVPeriodic();
+  if ((periodicU && box[1] - box[0] > bu2 - bu1 + 1e-9) || (periodicV && box[3] - box[2] > bv2 - bv1 + 1e-9))
+    throw NoExactPath("face box wider than the surface's period");
+  const double u0 = periodicU ? box[0] : std::max(box[0], bu1);
+  const double u1 = periodicU ? box[1] : std::min(box[1], bu2);
+  const double v0 = periodicV ? box[2] : std::max(box[2], bv1);
+  const double v1 = periodicV ? box[3] : std::min(box[3], bv2);
   if (u1 - u0 > 1e-9 && v1 - v0 > 1e-9 &&
-      (u0 > bu1 + 1e-9 || u1 < bu2 - 1e-9 || v0 > bv1 + 1e-9 || v1 < bv2 - 1e-9)) {
+      (std::fabs(u0 - bu1) > 1e-9 || std::fabs(u1 - bu2) > 1e-9 || std::fabs(v0 - bv1) > 1e-9 ||
+       std::fabs(v1 - bv2) > 1e-9)) {
     bs->Segment(u0, u1, v0, v1, 1e-9, 1e-9);
   }
+  if (bs->IsUPeriodic()) bs->SetUNotPeriodic();
+  if (bs->IsVPeriodic()) bs->SetVNotPeriodic();
+  bs->Bounds(bu1, bu2, bv1, bv2);
+  // Coverage: the patches span the face's box, up to the slack of a box the
+  // kernel computes from the pcurves (1e-7 of the span).
+  const double slackU = 1e-9 + 1e-7 * std::fabs(box[1] - box[0]);
+  const double slackV = 1e-9 + 1e-7 * std::fabs(box[3] - box[2]);
+  if (bu1 > box[0] + slackU || bu2 < box[1] - slackU || bv1 > box[2] + slackV || bv2 < box[3] - slackV)
+    throw NoExactPath("B-spline patches do not cover the face's parameter box");
   BezierSet set;
   set.rational = bs->IsURational() || bs->IsVRational();
   set.degU = bs->UDegree();
@@ -886,33 +951,56 @@ inline void reverseCurve(TrimCurve& curve) {
 }
 
 // Cubic Hermite pieces of a parameter-space curve p(tau), tau in [0, 1], with
-// derivatives by central differences. `pieces` is fixed by the caller from
-// the curve's class and knot structure, so the structure does not follow the
-// geometry. `distance` measures, for a pair of parameter points, their 3D
-// distance on the surface; the largest one at interior samples is the error.
-inline void hermitePieces(const std::function<Point2(double)>& p, int pieces,
-                          const std::function<double(const Point2&, const Point2&)>& distance,
-                          std::vector<TrimCurve>& out, double& worst) {
+// derivatives by central differences. `distance` measures, for a pair of
+// parameter points, their 3D distance on the surface. The error of a piece
+// is measured at kTrimSamples interior points against the same parameter of
+// the source (a parametric distance, so never below the geometric one there).
+// `pieces` is fixed by the caller from the curve's class and knot structure;
+// when the error exceeds kTrimCeilingMm the count is multiplied once by
+// kTrimRefinement, a step fixed for every trim, never an error-driven search.
+// The structure follows the geometry only where a trim's error crosses the
+// ceiling. Returns the piece count written; `worst` is the largest error.
+inline int hermitePieces(const std::function<Point2(double)>& p, int basePieces,
+                         const std::function<double(const Point2&, const Point2&)>& distance,
+                         std::vector<TrimCurve>& out, double& worst) {
   auto derivative = [&](double tau) {
     const double h = 1e-6;
     const double a = std::max(0.0, tau - h), b = std::min(1.0, tau + h);
     const Point2 pa = p(a), pb = p(b);
     return Point2{(pb[0] - pa[0]) / (b - a), (pb[1] - pa[1]) / (b - a)};
   };
-  for (int k = 0; k < pieces; k++) {
-    const double t0 = static_cast<double>(k) / pieces;
-    const double t1 = static_cast<double>(k + 1) / pieces;
-    const double dt = t1 - t0;
-    const Point2 a = p(t0), b = p(t1);
-    const Point2 da = derivative(t0), db = derivative(t1);
-    const std::vector<Point2> poles{a,
-                                    {a[0] + da[0] * dt / 3, a[1] + da[1] * dt / 3},
-                                    {b[0] - db[0] * dt / 3, b[1] - db[1] * dt / 3},
-                                    b};
-    TrimCurve curve = bezierTrim(poles, {});
-    for (double s : {0.25, 0.5, 0.75}) worst = std::max(worst, distance(p(t0 + s * dt), trimPoint(curve, s)));
-    out.push_back(std::move(curve));
+  auto build = [&](int pieces, std::vector<TrimCurve>& curves) {
+    double error = 0;
+    for (int k = 0; k < pieces; k++) {
+      const double t0 = static_cast<double>(k) / pieces;
+      const double t1 = static_cast<double>(k + 1) / pieces;
+      const double dt = t1 - t0;
+      const Point2 a = p(t0), b = p(t1);
+      const Point2 da = derivative(t0), db = derivative(t1);
+      const std::vector<Point2> poles{a,
+                                      {a[0] + da[0] * dt / 3, a[1] + da[1] * dt / 3},
+                                      {b[0] - db[0] * dt / 3, b[1] - db[1] * dt / 3},
+                                      b};
+      TrimCurve curve = bezierTrim(poles, {});
+      for (int i = 1; i <= kTrimSamples; i++) {
+        const double s = static_cast<double>(i) / (kTrimSamples + 1);
+        error = std::max(error, distance(p(t0 + s * dt), trimPoint(curve, s)));
+      }
+      curves.push_back(std::move(curve));
+    }
+    return error;
+  };
+  std::vector<TrimCurve> curves;
+  int pieces = basePieces;
+  double error = build(pieces, curves);
+  if (error > kTrimCeilingMm && pieces * kTrimRefinement <= 4096) {
+    curves.clear();
+    pieces *= kTrimRefinement;
+    error = build(pieces, curves);
   }
+  worst = std::max(worst, error);
+  out.insert(out.end(), curves.begin(), curves.end());
+  return pieces;
 }
 
 // The edge's pcurve on the face, directed as the edge is used in the face, in
@@ -977,14 +1065,13 @@ inline std::vector<TrimCurve> readPcurve(const TopoDS_Edge& edge, const TopoDS_F
     // Higher-degree B-splines and Beziers, other conics, offsets: cubic pieces,
     // kSpanPieces a knot span (the curve's own structure, not its shape).
     const int spans = std::max(1, adaptor->NbIntervals(GeomAbs_CN));
-    const int pieces = std::min(4096, spans * kSpanPieces);
     double worst = 0;
-    hermitePieces(
+    const int pieces = hermitePieces(
       [&](double tau) {
         const gp_Pnt2d p = adaptor->Value(first + (last - first) * tau);
         return Point2{p.X(), p.Y()};
       },
-      pieces,
+      std::min(1024, spans * kSpanPieces),
       [&](const Point2& a, const Point2& b) {
         return vlen(vsub(toVec(surface.Value(a[0], a[1])), toVec(surface.Value(b[0], b[1]))));
       },
@@ -1008,15 +1095,17 @@ inline void mapTrim(const TrimCurve& curve, const UVMap& map, const BRepAdaptor_
                     std::vector<TrimCurve>& out, bool& approximated, Stats& stats) {
   if (curve.type == kCurveLine) {
     const auto& v = curve.values;
-    const bool alongU = std::fabs(v[3] - v[1]) <= 1e-12;
-    const bool alongV = std::fabs(v[2] - v[0]) <= 1e-12;
+    // Relative to the coordinate, so a nearly iso line does not flip between
+    // one line and kMappedTrimPieces cubics as the geometry moves.
+    const bool alongU = std::fabs(v[3] - v[1]) <= 1e-12 * std::max({1.0, std::fabs(v[1]), std::fabs(v[3])});
+    const bool alongV = std::fabs(v[2] - v[0]) <= 1e-12 * std::max({1.0, std::fabs(v[0]), std::fabs(v[2])});
     if (alongU || alongV) {
       out.push_back({kCurveLine, {map.u.map(v[0]), map.v.map(v[1]), map.u.map(v[2]), map.v.map(v[3])}});
       return;
     }
   }
   double worst = 0;
-  hermitePieces(
+  const int pieces = hermitePieces(
     [&](double tau) {
       const Point2 p = trimPoint(curve, tau);
       return Point2{map.u.map(p[0]), map.v.map(p[1])};
@@ -1028,7 +1117,10 @@ inline void mapTrim(const TrimCurve& curve, const UVMap& map, const BRepAdaptor_
       return vlen(vsub(toVec(pa), toVec(pb)));
     },
     out, worst);
-  stats.approximatedCurves += kMappedTrimPieces;
+  // Still above the ceiling after the fixed refinement: the face is fitted in
+  // the kernel's parameter instead (PA-1 question 3), where trims need no map.
+  if (worst > kTrimCeilingMm) throw MappedTrimOverCeiling{};
+  stats.approximatedCurves += static_cast<uint32_t>(pieces);
   stats.trimApproximationMm = std::max(stats.trimApproximationMm, worst);
   approximated = true;
 }
@@ -1124,6 +1216,7 @@ enum Section : int {
 
 struct PartTable {
   Words sections[kSectionWords];
+  Words faceInfo;  // section 16
   std::string diagnostics;
   uint32_t faceCount = 0, loopCount = 0, curveCount = 0, poleCount = 0, edgeCount = 0, pointCount = 0;
   bool closed = false;
@@ -1155,6 +1248,7 @@ inline void extractPart(const TopoDS_Shape& shape, double linearTolerance, doubl
   Words& loopBoxes = table.sections[kLoopBoxes];
   Words& faceIds = table.sections[kFaceIds];
   Words& edgeIds = table.sections[kEdgeIds];
+  Words& faceInfo = table.faceInfo;
   Stats& stats = table.stats;
 
   NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> edges;
@@ -1187,119 +1281,173 @@ inline void extractPart(const TopoDS_Shape& shape, double linearTolerance, doubl
     const bool untrimmed = BRep_Tool::NaturalRestriction(face);
     if (untrimmed) flags |= kFlagUntrimmed;
 
-    // Surface record: exact when the class has one, else a fit; a face that
-    // fails both is written as the identity plane and reported.
+    // Surface record: exact when the class has one, else a fit. A face that
+    // fails both is written as the identity plane, so the sections stay
+    // tiled, and is marked fatal in faceInfo. Stats are restored when a
+    // tentative record is replaced.
+    uint32_t failure = 0;
     const uint32_t surfaceOffset = surfaces.size();
     uint32_t kind = kKindPlane;
     UVMap map;
-    {
-      Words record;
-      auto fit = [&]() {
-        record.clear();
-        map = UVMap{};
-        try {
-          writeFittedSurface(record, adaptor, box, stats);
-          kind = kKindBezierSet;
-          flags |= kFlagFitted;
-        } catch (const Standard_Failure&) {
-          record.clear();
-        }
-      };
+    Words record;
+    const Stats beforeRecord = stats;
+    auto fit = [&]() {
+      record.clear();
+      map = UVMap{};
       try {
-        kind = writeExactSurface(record, adaptor, type, box, map, stats);
-      } catch (const NoExactPath&) {
-        fit();
+        writeFittedSurface(record, adaptor, box, stats);
+        kind = kKindBezierSet;
+        flags |= kFlagFitted;
       } catch (const Standard_Failure&) {
-        fit();
+        record.clear();
       }
-      if (record.data.empty()) {
-        stats.failures.push_back("face " + std::to_string(ordinal) + ": no surface record");
-        kind = kKindPlane;
-        flags &= ~kFlagFitted;
-        writeFrame(record, kIdentityFrame);
-      }
-      surfaces.append(record);
+    };
+    try {
+      kind = writeExactSurface(record, adaptor, type, box, map, stats);
+    } catch (const NoExactPath&) {
+      fit();
+    } catch (const Standard_Failure&) {
+      fit();
     }
+
+    // Trim loops, wires in explorer order, curves in connected order, into
+    // this face's own buffers so a refit can rebuild them. An untrimmed face
+    // has none (its parameter box is the face).
+    Words faceLoops, faceCurves, facePoles, faceLoopBoxes;
+    uint32_t loopCount = 0, curveCount = 0, poleCount = 0;
+    bool approximated = false;
+    const TopoDS_Wire outerWire = BRepTools::OuterWire(face);
+    auto buildLoops = [&]() {
+      faceLoops.clear();
+      faceCurves.clear();
+      facePoles.clear();
+      faceLoopBoxes.clear();
+      loopCount = curveCount = poleCount = 0;
+      approximated = false;
+      failure = 0;
+      for (TopExp_Explorer wireExplorer(face, TopAbs_WIRE); wireExplorer.More(); wireExplorer.Next()) {
+        if (untrimmed) {
+          stats.untrimmedLoopsDropped++;
+          continue;
+        }
+        const TopoDS_Wire& wire = TopoDS::Wire(wireExplorer.Current());
+        if (!isTrimOrientation(wire.Orientation())) {
+          stats.skippedWires++;
+          continue;
+        }
+        std::vector<TrimCurve> curves;
+        bool dropped = false;
+        for (const TopoDS_Edge& edge : trimEdgesOf(wire, face, stats)) {
+          try {
+            std::vector<TrimCurve> piece = readPcurve(edge, face, adaptor, approximated, stats);
+            if (map.mapped()) {
+              for (const TrimCurve& curve : piece) mapTrim(curve, map, adaptor, curves, approximated, stats);
+            } else {
+              curves.insert(curves.end(), piece.begin(), piece.end());
+            }
+          } catch (const NoExactPath& error) {
+            // The edge's curves would be missing from the loop: fatal (I7).
+            dropped = true;
+            stats.failures.push_back("face " + std::to_string(ordinal) + " pcurve: " + error.what());
+          } catch (const Standard_Failure& error) {
+            dropped = true;
+            stats.failures.push_back("face " + std::to_string(ordinal) + " pcurve: " + describe(error));
+          }
+        }
+        if (curves.empty()) {
+          // A wire with no trimming edge use is skipped harmlessly; one whose
+          // every pcurve failed would lose a boundary or a hole.
+          stats.skippedWires++;
+          if (dropped) failure = std::max(failure, kFailWireDropped);
+          continue;
+        }
+        if (dropped && failure == 0) failure = kFailTrimDropped;
+        std::array<double, 4> loopBox{INFINITY, -INFINITY, INFINITY, -INFINITY};
+        faceLoops.u(table.curveCount + curveCount);
+        faceLoops.u(static_cast<uint32_t>(curves.size()));
+        faceLoops.u(wire.IsSame(outerWire) ? kLoopOuter : 0);
+        faceLoops.u(0);
+        for (const TrimCurve& curve : curves) {
+          extendCurveBox(loopBox, curve);
+          uint32_t header = curve.type;
+          if (curve.type == kCurveBezier) {
+            header |= static_cast<uint32_t>(curve.degree) << 8;
+            if (curve.rational) header |= kCurveRational;
+            faceCurves.u(header);
+            faceCurves.u(table.poleCount + poleCount);
+            for (int k = 0; k < 6; k++) faceCurves.u(0);
+            for (double value : curve.values) facePoles.f(value);
+            poleCount += static_cast<uint32_t>(curve.degree + 1);
+          } else {
+            faceCurves.u(header);
+            for (double value : curve.values) faceCurves.f(value);
+            for (size_t k = curve.values.size(); k < 7; k++) faceCurves.u(0);
+          }
+          curveCount++;
+        }
+        faceLoopBoxes.f(roundedDown(loopBox[0]));
+        faceLoopBoxes.f(roundedUp(loopBox[1]));
+        faceLoopBoxes.f(roundedDown(loopBox[2]));
+        faceLoopBoxes.f(roundedUp(loopBox[3]));
+        loopCount++;
+      }
+    };
+    if (!record.data.empty()) {
+      try {
+        buildLoops();
+      } catch (const MappedTrimOverCeiling&) {
+        // Replace the exact record by a fit in the kernel's parameter and
+        // rebuild the trims without a map. The stats of the first attempt
+        // are discarded; the refit is counted.
+        stats = beforeRecord;
+        stats.failures.push_back("face " + std::to_string(ordinal) +
+                                 ": mapped trim above the 1e-3 mm ceiling; surface fitted");
+        flags &= ~kFlagFitted;
+        fit();
+        if (!record.data.empty()) buildLoops();
+      }
+    }
+    if (record.data.empty()) {
+      stats.failures.push_back("face " + std::to_string(ordinal) + ": no surface record (surface class " +
+                               std::to_string(static_cast<int>(type)) + ")");
+      kind = kKindPlane;
+      flags &= ~kFlagFitted;
+      map = UVMap{};
+      writeFrame(record, kIdentityFrame);
+      buildLoops();
+      failure = kFailNoRecord;
+    }
+    surfaces.append(record);
+    loops.append(faceLoops);
+    curveWords.append(faceCurves);
+    poles.append(facePoles);
+    loopBoxes.append(faceLoopBoxes);
+    const uint32_t firstLoop = table.loopCount;
+    table.loopCount += loopCount;
+    table.curveCount += curveCount;
+    table.poleCount += poleCount;
+    if (approximated) flags |= kFlagApproximatedTrims;
 
     {
       Bnd_Box bnd;
       BRepBndLib::Add(face, bnd, false);
       std::array<double, 6> bounds{0, 0, 0, 0, 0, 0};
-      if (bnd.IsVoid()) stats.failures.push_back("face " + std::to_string(ordinal) + ": void bounding box");
-      else bounds = {bnd.GetXMin(), bnd.GetYMin(), bnd.GetZMin(), bnd.GetXMax(), bnd.GetYMax(), bnd.GetZMax()};
-      for (int k = 0; k < 3; k++) {
-        partBox[k] = std::min(partBox[k], bounds[k]);
-        partBox[k + 3] = std::max(partBox[k + 3], bounds[k + 3]);
+      if (bnd.IsVoid()) {
+        // Not in the part box (a zero box would pull in the origin).
+        stats.failures.push_back("face " + std::to_string(ordinal) + ": void bounding box");
+      } else {
+        bounds = {bnd.GetXMin(), bnd.GetYMin(), bnd.GetZMin(), bnd.GetXMax(), bnd.GetYMax(), bnd.GetZMax()};
+        for (int k = 0; k < 3; k++) {
+          partBox[k] = std::min(partBox[k], bounds[k]);
+          partBox[k + 3] = std::max(partBox[k + 3], bounds[k + 3]);
+        }
       }
       for (int k = 0; k < 6; k++) faceBoxes.f(k < 3 ? roundedDown(bounds[k]) : roundedUp(bounds[k]));
     }
 
-    // Trim loops, wires in explorer order, curves in connected order. An
-    // untrimmed face has none (its parameter box is the face).
-    const uint32_t firstLoop = table.loopCount;
-    uint32_t loopCount = 0;
-    bool approximated = false;
-    const TopoDS_Wire outerWire = BRepTools::OuterWire(face);
-    for (TopExp_Explorer wireExplorer(face, TopAbs_WIRE); wireExplorer.More(); wireExplorer.Next()) {
-      if (untrimmed) {
-        stats.untrimmedLoopsDropped++;
-        continue;
-      }
-      const TopoDS_Wire& wire = TopoDS::Wire(wireExplorer.Current());
-      if (!isTrimOrientation(wire.Orientation())) {
-        stats.skippedWires++;
-        continue;
-      }
-      std::vector<TrimCurve> curves;
-      for (const TopoDS_Edge& edge : trimEdgesOf(wire, face, stats)) {
-        try {
-          std::vector<TrimCurve> piece = readPcurve(edge, face, adaptor, approximated, stats);
-          if (map.mapped()) {
-            for (const TrimCurve& curve : piece) mapTrim(curve, map, adaptor, curves, approximated, stats);
-          } else {
-            curves.insert(curves.end(), piece.begin(), piece.end());
-          }
-        } catch (const NoExactPath& error) {
-          stats.failures.push_back("face " + std::to_string(ordinal) + " pcurve: " + error.what());
-        } catch (const Standard_Failure& failure) {
-          stats.failures.push_back("face " + std::to_string(ordinal) + " pcurve: " + describe(failure));
-        }
-      }
-      if (curves.empty()) {
-        stats.skippedWires++;
-        continue;
-      }
-      std::array<double, 4> loopBox{INFINITY, -INFINITY, INFINITY, -INFINITY};
-      loops.u(table.curveCount);
-      loops.u(static_cast<uint32_t>(curves.size()));
-      loops.u(wire.IsSame(outerWire) ? kLoopOuter : 0);
-      loops.u(0);
-      for (const TrimCurve& curve : curves) {
-        extendCurveBox(loopBox, curve);
-        uint32_t header = curve.type;
-        if (curve.type == kCurveBezier) {
-          header |= static_cast<uint32_t>(curve.degree) << 8;
-          if (curve.rational) header |= kCurveRational;
-          curveWords.u(header);
-          curveWords.u(table.poleCount);
-          for (int k = 0; k < 6; k++) curveWords.u(0);
-          for (double value : curve.values) poles.f(value);
-          table.poleCount += static_cast<uint32_t>(curve.degree + 1);
-        } else {
-          curveWords.u(header);
-          for (double value : curve.values) curveWords.f(value);
-          for (size_t k = curve.values.size(); k < 7; k++) curveWords.u(0);
-        }
-        table.curveCount++;
-      }
-      loopBoxes.f(roundedDown(loopBox[0]));
-      loopBoxes.f(roundedUp(loopBox[1]));
-      loopBoxes.f(roundedDown(loopBox[2]));
-      loopBoxes.f(roundedUp(loopBox[3]));
-      table.loopCount++;
-      loopCount++;
-    }
-    if (approximated) flags |= kFlagApproximatedTrims;
+    const uint32_t mapBits = (map.u.conic ? kMapU : 0u) | (map.v.conic ? kMapV : 0u);
+    faceInfo.u(mapBits | (failure << 8) | (static_cast<uint32_t>(type) << 16));
+    if (failure) stats.failedFaces++;
 
     // Edges of this face, first seen in face order.
     for (TopExp_Explorer edgeExplorer(face, TopAbs_EDGE); edgeExplorer.More(); edgeExplorer.Next())
@@ -1404,13 +1552,14 @@ inline ReplicadFaceTableData ReplicadExtractFaceTable(
   extractPart(shape, linearTolerance, angularTolerance, static_cast<uint32_t>(materialIndex), table);
 
   constexpr uint32_t headerBytes = 384;
-  constexpr uint32_t sectionCount = 16;
+  constexpr uint32_t sectionCount = 17;
   const Words* shadowOf[4] = {&table.sections[kSurfaces], &table.sections[kCurves], &table.sections[kTrimPoles],
                               &table.sections[kFaces]};
   uint32_t lengths[sectionCount];
   for (uint32_t i = 0; i < kSectionWords; i++) lengths[i] = table.sections[i].size() * 4;
   for (uint32_t i = 0; i < 4; i++) lengths[kSectionWords + i] = static_cast<uint32_t>(shadowOf[i]->wide.size() * 8);
   lengths[15] = static_cast<uint32_t>(table.diagnostics.size());
+  lengths[16] = table.faceInfo.size() * 4;
   uint32_t offsets[sectionCount];
   uint32_t total = headerBytes;
   for (uint32_t i = 0; i < sectionCount; i++) {
@@ -1425,10 +1574,10 @@ inline ReplicadFaceTableData ReplicadExtractFaceTable(
 
   uint32_t head[64] = {0};
   head[0] = 0x324E4654u;  // 'TFN2'
-  head[1] = 2;
+  head[1] = 3;
   head[2] = headerBytes;
   head[3] = sectionCount;
-  for (uint32_t i = 0; i < sectionCount; i++) {
+  for (uint32_t i = 0; i < 16; i++) {
     head[4 + i * 2] = offsets[i];
     head[5 + i * 2] = lengths[i];
   }
@@ -1448,6 +1597,9 @@ inline ReplicadFaceTableData ReplicadExtractFaceTable(
   head[49] = table.stats.exactRevolutions;
   head[50] = table.stats.exactExtrusions;
   head[51] = static_cast<uint32_t>(materialIndex);
+  head[52] = table.stats.failedFaces;
+  head[53] = offsets[16];
+  head[54] = lengths[16];
   std::memcpy(result.bytesPtr_, head, sizeof(head));
 
   double reals[16] = {0};
@@ -1470,6 +1622,7 @@ inline ReplicadFaceTableData ReplicadExtractFaceTable(
   }
   if (!table.diagnostics.empty())
     std::memcpy(result.bytesPtr_ + offsets[15], table.diagnostics.data(), table.diagnostics.size());
+  if (lengths[16] > 0) std::memcpy(result.bytesPtr_ + offsets[16], table.faceInfo.data.data(), lengths[16]);
   return result;
 }
 

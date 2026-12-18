@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
@@ -29,6 +29,14 @@ const KIND = {
   bezierSet: 7,
 };
 const FLAG = { reversed: 1, untrimmed: 8, fitted: 32, approximatedTrims: 64 };
+// faceInfo: bits 0..3 parameter map, 8..11 fatal cause, 16..31 surface class.
+const MAP = { u: 1, v: 2 };
+const CAUSE = { noRecord: 1, trimDropped: 2, wireDropped: 3 };
+const infoMap = (info) => info & 0xf;
+const infoCause = (info) => (info >>> 8) & 0xf;
+const infoClass = (info) => info >>> 16;
+// GeomAbs_SurfaceType's numbering (the bindings expose it by name).
+const SURFACE_CLASS = { cylinder: 1, surfaceOfRevolution: 7 };
 
 const runtimes = [
   {
@@ -47,8 +55,9 @@ const runtimes = [
   },
 ];
 
-// Reads the native part buffer (layout in wrappers/face-table-extractor.cpp):
-// a 384-byte header (u32[64], f64[16]) and 16 sections.
+// Reads the native part buffer (layout in docs/tfn2.md): a 384-byte header
+// (u32[64], f64[16]) and 17 sections, section 16's directory pair at words 53
+// and 54.
 const readPart = (oc, result) => {
   const start = result.getBytesPtr() >>> 0;
   const bytes = new Uint8Array(oc.wasmMemory.buffer).slice(
@@ -57,18 +66,21 @@ const readPart = (oc, result) => {
   );
   const view = new DataView(bytes.buffer);
   const word = (index) => view.getUint32(index * 4, true);
-  const section = (index) =>
-    bytes.buffer.slice(
-      word(4 + index * 2),
-      word(4 + index * 2) + word(5 + index * 2)
-    );
+  const pair = (index) =>
+    index === 16
+      ? [word(53), word(54)]
+      : [word(4 + index * 2), word(5 + index * 2)];
+  const section = (index) => {
+    const [offset, length] = pair(index);
+    return bytes.buffer.slice(offset, offset + length);
+  };
   return {
     bytes,
     magic: word(0),
     version: word(1),
     headerBytes: word(2),
     sectionCount: word(3),
-    offsets: Array.from({ length: 16 }, (_, index) => word(4 + index * 2)),
+    offsets: Array.from({ length: 17 }, (_, index) => pair(index)[0]),
     counts: {
       faces: word(36),
       loops: word(37),
@@ -88,6 +100,7 @@ const readPart = (oc, result) => {
       exactRevolutions: word(49),
       exactExtrusions: word(50),
       material: word(51),
+      failedFaces: word(52),
     },
     bounds: Array.from({ length: 6 }, (_, k) =>
       view.getFloat64(256 + k * 8, true)
@@ -112,6 +125,7 @@ const readPart = (oc, result) => {
     trimPoles64: new Float64Array(section(13)),
     faces64: new Float64Array(section(14)),
     diagnostics: new TextDecoder().decode(section(15)),
+    faceInfo: new Uint32Array(section(16)),
   };
 };
 
@@ -269,8 +283,15 @@ const expectRecordsPerFace = (part) => {
   part.trimPoles64.forEach((value, k) =>
     expect(Math.fround(value)).toBe(part.trimPoles[k])
   );
+  expect(part.faceInfo.length).toBe(part.counts.faces);
+  for (const info of part.faceInfo) {
+    expect(info & 0xf0f0).toBe(0); // reserved bits
+    expect(infoMap(info) & ~3).toBe(0);
+    expect(infoCause(info)).toBe(0);
+  }
   expect(part.diagnostics).toBe("");
   expect(part.stats.failures).toBe(0);
+  expect(part.stats.failedFaces).toBe(0);
 };
 
 const readFixture = (oc, name) =>
@@ -312,6 +333,51 @@ const structureWords = (part) => {
       words.push(...part.surfaces.slice(offset + 12, offset + 16));
   }
   return words;
+};
+
+/** The patch boxes of a kind 7 record: [min u, max u, min v, max v]. */
+const patchCover = (part, offset) => {
+  const s = part.surfaces64;
+  const degU = part.surfaces[offset + 12];
+  const degV = part.surfaces[offset + 13];
+  const stride = 4 + 4 * (degU + 1) * (degV + 1);
+  const cover = [Infinity, -Infinity, Infinity, -Infinity];
+  for (let patch = 0; patch < part.surfaces[offset + 15]; patch++) {
+    const base = offset + 16 + patch * stride;
+    cover[0] = Math.min(cover[0], s[base]);
+    cover[1] = Math.max(cover[1], s[base + 1]);
+    cover[2] = Math.min(cover[2], s[base + 2]);
+    cover[3] = Math.max(cover[3], s[base + 3]);
+  }
+  return cover;
+};
+
+/** A point of a written trim curve at tau, from the 64-bit shadows. */
+const trimCurvePoint = (part, curve, tau) => {
+  const base = curve * CURVE_WORDS;
+  const header = part.curves[base];
+  const f = (k) => part.curves64[base + k];
+  switch (header & 0xff) {
+    case 0:
+      return [f(1) + (f(3) - f(1)) * tau, f(2) + (f(4) - f(2)) * tau];
+    case 1: {
+      const angle = f(4) + f(5) * tau;
+      return [f(1) + f(3) * Math.cos(angle), f(2) + f(3) * Math.sin(angle)];
+    }
+    default: {
+      const degree = (header >> 8) & 0xf;
+      const first = part.curves[base + 1];
+      const sum = [0, 0, 0];
+      for (let k = 0; k <= degree; k++) {
+        let c = 1;
+        for (let i = 1; i <= k; i++) c = (c * (degree - k + i)) / i;
+        const b = c * tau ** k * (1 - tau) ** (degree - k);
+        for (let j = 0; j < 3; j++)
+          sum[j] += b * part.trimPoles64[(first + k) * 3 + j];
+      }
+      return [sum[0] / sum[2], sum[1] / sum[2]];
+    }
+  }
 };
 
 // The patch-linear parameter of a circle or ellipse direction: four equal
@@ -387,9 +453,9 @@ for (const runtime of runtimes) {
       try {
         const part = extract(oc, shape, 3);
         expect(part.magic).toBe(TFN2);
-        expect(part.version).toBe(2);
+        expect(part.version).toBe(3);
         expect(part.headerBytes).toBe(384);
-        expect(part.sectionCount).toBe(16);
+        expect(part.sectionCount).toBe(17);
         part.offsets.forEach((offset) => expect(offset % 8).toBe(0));
         expect(part.counts).toMatchObject({
           faces: 6,
@@ -548,6 +614,9 @@ for (const runtime of runtimes) {
               const offset = word(1);
               expect(part.surfaces[offset + 12]).toBe(2); // rational quadratic arcs in u
               expect(part.surfaces[offset + 14]).toBe(1); // rational
+              expect(infoClass(part.faceInfo[index])).toBe(
+                SURFACE_CLASS.surfaceOfRevolution
+              );
               // Evaluate the record against the kernel inside the face's box.
               const [u0, u1, v0, v1] = [7, 8, 9, 10].map(
                 (k) => part.faces64[index * FACE_WORDS + k]
@@ -555,6 +624,10 @@ for (const runtime of runtimes) {
               const conicProfile =
                 adaptor.BasisCurve().GetType() ===
                 oc.GeomAbs_CurveType.GeomAbs_Ellipse;
+              // The patch-linear parameter: u always, v for a conic profile.
+              expect(infoMap(part.faceInfo[index])).toBe(
+                MAP.u | (conicProfile ? MAP.v : 0)
+              );
               const mapU = conicMap(u0, u1);
               const mapV = conicProfile ? conicMap(v0, v1) : (v) => v;
               let worst = 0;
@@ -615,6 +688,259 @@ for (const runtime of runtimes) {
       }
     }
   );
+
+  // § 6: a kernel face of degree above 13 has no version 1 record; the writer
+  // fits it (bicubic) and flags it, so the table stays valid.
+  variantTest("a B-spline face of degree 14 is fitted", async (oc) => {
+    const n = 16;
+    const points = new oc.NCollection_Array2_gp_Pnt(1, n, 1, n);
+    for (let i = 1; i <= n; i++)
+      for (let j = 1; j <= n; j++)
+        points.SetValue(
+          i,
+          j,
+          new oc.gp_Pnt(i, j, Math.sin(i * 0.4) * Math.cos(j * 0.3) * 3)
+        );
+    const api = new oc.GeomAPI_PointsToBSplineSurface(
+      points,
+      14,
+      14,
+      oc.GeomAbs_Shape.GeomAbs_C2,
+      1e-6
+    );
+    expect(api.Surface().UDegree()).toBe(14);
+    const face = new oc.BRepBuilderAPI_MakeFace(api.Surface(), 1e-6).Face();
+    try {
+      const part = extract(oc, face);
+      expect(part.faces[0]).toBe(KIND.bezierSet);
+      expect(part.faces[4] & FLAG.fitted).toBe(FLAG.fitted);
+      const offset = part.faces[1];
+      expect(part.surfaces[offset + 12]).toBeLessThanOrEqual(13);
+      expect(part.surfaces[offset + 13]).toBeLessThanOrEqual(13);
+      expect(part.stats.fittedSurfaces).toBe(1);
+      expect(part.tolerance.surfaceFit).toBeGreaterThan(0);
+      expect(part.tolerance.surfaceFit).toBeLessThanOrEqual(1e-3);
+      expectRecordsPerFace(part);
+    } finally {
+      face.delete();
+      points.delete();
+    }
+  });
+
+  // A u-periodic B-spline face whose parameter box runs past the period's
+  // end (u in [6, 10], period [0, 8]): the patches cover the whole box and
+  // match the kernel, instead of being clamped to [6, 8].
+  variantTest(
+    "a periodic B-spline face across the seam is covered by its patches",
+    async (oc) => {
+      const count = 8;
+      const poles = new oc.NCollection_Array2_gp_Pnt(1, count, 1, 2);
+      for (let i = 1; i <= count; i++) {
+        const a = (2 * Math.PI * (i - 1)) / count;
+        poles.SetValue(
+          i,
+          1,
+          new oc.gp_Pnt(10 * Math.cos(a), 10 * Math.sin(a), 0)
+        );
+        poles.SetValue(
+          i,
+          2,
+          new oc.gp_Pnt(10 * Math.cos(a), 10 * Math.sin(a), 10)
+        );
+      }
+      const uKnots = new oc.NCollection_Array1_double(1, count + 1);
+      const uMults = new oc.NCollection_Array1_int(1, count + 1);
+      for (let i = 1; i <= count + 1; i++) {
+        uKnots.SetValue(i, i - 1);
+        uMults.SetValue(i, 1);
+      }
+      const vKnots = new oc.NCollection_Array1_double(1, 2);
+      const vMults = new oc.NCollection_Array1_int(1, 2);
+      vKnots.SetValue(1, 0);
+      vKnots.SetValue(2, 1);
+      vMults.SetValue(1, 2);
+      vMults.SetValue(2, 2);
+      const surface = new oc.Geom_BSplineSurface(
+        poles,
+        uKnots,
+        vKnots,
+        uMults,
+        vMults,
+        3,
+        1,
+        true,
+        false
+      );
+      expect(surface.IsUPeriodic()).toBe(true);
+      const face = new oc.BRepBuilderAPI_MakeFace(
+        surface,
+        6,
+        10,
+        0,
+        1,
+        1e-7
+      ).Face();
+      const adaptor = new oc.BRepAdaptor_Surface(face, true);
+      try {
+        const part = extract(oc, face);
+        expect(part.faces[0]).toBe(KIND.bezierSet);
+        const box = [7, 8, 9, 10].map((k) => part.faces64[k]);
+        expect(box).toEqual([6, 10, 0, 1]);
+        const cover = patchCover(part, part.faces[1]);
+        expect(cover[0]).toBeLessThanOrEqual(box[0] + 1e-9);
+        expect(cover[1]).toBeGreaterThanOrEqual(box[1] - 1e-9);
+        let worst = 0;
+        for (const a of [0.05, 0.3, 0.5, 0.7, 0.95])
+          for (const b of [0.1, 0.6]) {
+            const [u, v] = [6 + 4 * a, b];
+            const kernel = adaptor.Value(u, v);
+            const record = bezierSetPoint(part, part.faces[1], u, v);
+            worst = Math.max(
+              worst,
+              Math.hypot(
+                record[0] - kernel.X(),
+                record[1] - kernel.Y(),
+                record[2] - kernel.Z()
+              )
+            );
+            kernel.delete();
+          }
+        expect(worst).toBeLessThan(1e-9);
+        expect(part.faces[4] & FLAG.fitted).toBe(0);
+        expectRecordsPerFace(part);
+      } finally {
+        adaptor.delete();
+        face.delete();
+      }
+    }
+  );
+
+  // I7, T6: a face whose trim cannot be written is not drawn with a boundary
+  // missing. Here the face's only wire has no pcurve on the cylinder, so the
+  // face is fatal in faceInfo (cause 3, the cylinder class) and counted in
+  // header word 52; a consumer refuses the view on that count.
+  variantTest(
+    "a face with a dropped trim is marked failed in its record and the header",
+    async (oc) => {
+      const surface = new oc.Geom_CylindricalSurface(new oc.gp_Ax3(), 5);
+      const circle = new oc.gp_Circ(
+        new oc.gp_Ax2(new oc.gp_Pnt(0, 0, 2), new oc.gp_Dir(0, 0, 1)),
+        5
+      );
+      const edge = new oc.BRepBuilderAPI_MakeEdge(circle).Edge();
+      const wire = new oc.BRepBuilderAPI_MakeWire(edge).Wire();
+      const face = new oc.BRepBuilderAPI_MakeFace(surface, wire, true).Face();
+      try {
+        const part = extract(oc, face);
+        expect(part.counts.faces).toBe(1);
+        expect(infoCause(part.faceInfo[0])).toBe(CAUSE.wireDropped);
+        expect(infoClass(part.faceInfo[0])).toBe(SURFACE_CLASS.cylinder);
+        expect(part.stats.failedFaces).toBe(1);
+        expect(part.diagnostics).toMatch(/face 0 pcurve/);
+        // The face's own words stay tiled and reserved words zero.
+        for (let k = 11; k < FACE_WORDS; k++) expect(part.faces[k]).toBe(0);
+      } finally {
+        face.delete();
+        wire.delete();
+        edge.delete();
+      }
+    }
+  );
+
+  // Trims on a reparameterised (mapped) face are approximated; their error is
+  // measured at 15 interior points a piece and stays under the 1e-3 mm
+  // ceiling. Independently: every point of a written hole trim, evaluated on
+  // the face's own record, lies on the cutting cylinder within that error.
+  variantTest(
+    "mapped trims stay on the kernel's intersection within the recorded error",
+    async (oc) => {
+      for (const [name, distanceToAxis, radius] of [
+        ["spline-revolve-cross-hole", ([, y, z]) => Math.hypot(y, z - 10), 1.5],
+        ["ellipse-prism-cross-hole", ([x, , z]) => Math.hypot(x, z - 10), 1],
+      ]) {
+        const shape = readFixture(oc, name);
+        try {
+          const part = extract(oc, shape);
+          expectRecordsPerFace(part);
+          expect(part.stats.fittedSurfaces, name).toBe(0);
+          expect(part.stats.approximatedCurves % 8, name).toBe(0);
+          expect(part.tolerance.trimApproximation, name).toBeGreaterThan(0);
+          expect(part.tolerance.trimApproximation, name).toBeLessThanOrEqual(
+            1e-3
+          );
+          let mappedTrims = 0;
+          let worst = 0;
+          for (let face = 0; face < part.counts.faces; face++) {
+            const word = (k) => part.faces[face * FACE_WORDS + k];
+            // The mapped faces; the hole's own cylinder is an exact record.
+            if (!(word(4) & FLAG.approximatedTrims)) continue;
+            if (word(0) !== KIND.bezierSet) continue;
+            for (let loop = word(2); loop < word(2) + word(3); loop++) {
+              const first = part.loops[loop * LOOP_WORDS];
+              const count = part.loops[loop * LOOP_WORDS + 1];
+              for (let curve = first; curve < first + count; curve++) {
+                if ((part.curves[curve * CURVE_WORDS] & 0xff) !== 2) continue;
+                mappedTrims++;
+                for (let i = 0; i <= 32; i++) {
+                  const [u, v] = trimCurvePoint(part, curve, i / 32);
+                  const point = bezierSetPoint(part, word(1), u, v);
+                  worst = Math.max(
+                    worst,
+                    Math.abs(distanceToAxis(point) - radius)
+                  );
+                }
+              }
+            }
+          }
+          expect(mappedTrims, name).toBeGreaterThan(0);
+          expect(worst, name).toBeLessThanOrEqual(
+            part.tolerance.trimApproximation + 1e-6
+          );
+        } finally {
+          shape.delete();
+        }
+      }
+    }
+  );
+}
+
+// The writer's bytes for a 10 x 20 x 30 box are pinned (fixtures/face-table/
+// box-10x20x30.tfn2), so a layout or content change shows here and the
+// consumer's decoder (Tau's @taucad/occt-core) can test against the same
+// bytes. The face and edge id sections are shape hashes, which depend on the
+// session, so their contents are compared to the mesh ids by the box test
+// above instead. Regenerate with `UPDATE_GOLDEN=1 pnpm test` after a deliberate
+// change, which also bumps header word 1 when the layout changes.
+const goldenPath = join(fixtureDir, "box-10x20x30.tfn2");
+for (const runtime of runtimes) {
+  test(`${runtime.name}: a box's part buffer equals the golden bytes`, async () => {
+    const oc = await runtime.initialize(runtime.wasmPath);
+    const box = new oc.BRepPrimAPI_MakeBox(10, 20, 30);
+    const shape = box.Shape();
+    try {
+      const part = extract(oc, shape);
+      const masked = (bytes) => {
+        const copy = new Uint8Array(bytes);
+        const view = new DataView(copy.buffer);
+        for (const index of [9, 10]) {
+          const offset = view.getUint32((4 + index * 2) * 4, true);
+          const length = view.getUint32((5 + index * 2) * 4, true);
+          copy.fill(0, offset, offset + length);
+        }
+        return copy;
+      };
+      if (process.env.UPDATE_GOLDEN && runtime.name === "single")
+        writeFileSync(goldenPath, masked(part.bytes));
+      const golden = new Uint8Array(readFileSync(goldenPath));
+      expect(part.bytes.length).toBe(golden.length);
+      expect(Buffer.from(masked(part.bytes)).equals(Buffer.from(golden))).toBe(
+        true
+      );
+    } finally {
+      shape.delete();
+      box.delete();
+    }
+  });
 }
 
 // Tau loads the kernel through `./single/init` and decodes the table from
