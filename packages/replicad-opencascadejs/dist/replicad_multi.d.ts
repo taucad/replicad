@@ -33094,7 +33094,7 @@ declare class ReplicadFaceTableData {
 
 declare class ReplicadFaceTableExtractor {
   constructor();
-  static extract(shape: TopoDS_Shape, linearTolerance: number, angularTolerance: number, partIndex: number): ReplicadFaceTableData;
+  static extract(shape: TopoDS_Shape, linearTolerance: number, angularTolerance: number, materialIndex: number): ReplicadFaceTableData;
   /** Releases the C++ object. The caller must ensure no further access. */
   delete(): void;
   [Symbol.dispose](): void;
