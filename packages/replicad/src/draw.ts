@@ -41,7 +41,7 @@ import type { FinderFunction } from "./finders/definitions";
 import { fillet2D, chamfer2D } from "./blueprints/customCorners";
 import { edgeToCurve, edgeToCurveOnPlane } from "./curves";
 import { ocScope } from "./register";
-import { _resolveReturn } from "./operationCacheHook";
+import { _resolveReturn, _runStep, _stepWanted } from "./operationCacheHook";
 import { BSplineApproximationConfig } from "./shapeHelpers";
 import { approximateForSVG } from "./blueprints/approximations";
 import { SingleFace } from "./finders";
@@ -575,7 +575,16 @@ export const drawParametricFunction = (
     );
   });
 
-  return drawPointsInterpolation(points, approximationConfig, { closeShape });
+  const interpolate = () =>
+    drawPointsInterpolation(points, approximationConfig, { closeShape });
+  if (!_stepWanted()) return interpolate();
+  // Keyed on the sampled points: the callback has run.
+  return _runStep({
+    op: "drawParametricFunction",
+    receiver: undefined,
+    values: () => [points, approximationConfig, closeShape],
+    compute: interpolate,
+  });
 };
 
 const edgesToDrawing = (edges: Edge[]): Drawing => {

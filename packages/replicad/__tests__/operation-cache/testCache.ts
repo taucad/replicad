@@ -9,7 +9,11 @@ import { createHash } from "node:crypto";
 import {
   bypassOperationCache,
   CompoundSketch,
+  CornerFinder,
   Drawing,
+  EdgeFinder,
+  FaceFinder,
+  finderClauseLog,
   finderClauses,
   getOC,
   Plane,
@@ -267,6 +271,33 @@ export function createTestCache(options: TestCacheOptions = {}) {
         parts.push(`${key}:${part}`);
       }
       return `{${parts.join(",")}}`;
+    }
+    const clauses = finderClauseLog(value);
+    if (clauses !== undefined) {
+      // A finder instance, by its clauses: value clauses by their values,
+      // combinators by their recorded callbacks.
+      const parts: unknown[] = [];
+      for (const [name, args] of clauses) {
+        const described = combinators.has(name)
+          ? (Array.isArray(args[0]) ? args[0] : [args[0]]).map((entry) =>
+              typeof entry === "function" ? recordFinder(entry) : undefined
+            )
+          : args.map((entry) => canonical(entry));
+        if (described.some((part) => typeof part !== "string")) {
+          reason = "finder not declarative";
+          return undefined;
+        }
+        parts.push([name, described]);
+      }
+      const kind =
+        value instanceof EdgeFinder
+          ? "E"
+          : value instanceof FaceFinder
+          ? "F"
+          : value instanceof CornerFinder
+          ? "C"
+          : "?";
+      return `finder:${kind}${JSON.stringify(parts)}`;
     }
     reason = `untracked ${(value as object).constructor?.name ?? "object"}`;
     return undefined;

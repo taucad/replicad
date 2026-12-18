@@ -28,7 +28,8 @@ export * from "./export/assemblyExporter";
 // Operation cache seam (see operationCache.ts). The routed free functions
 // replace the star exports of the same names above: an explicit export takes
 // precedence over `export *`.
-export { setOperationCache } from "./operationCache";
+export { setOperationCache, finderClauseLog } from "./operationCache";
+export type { FinderClause } from "./operationCache";
 export {
   getOperationCache,
   bypassOperationCache,

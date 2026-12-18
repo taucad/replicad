@@ -101,6 +101,14 @@ export interface ClassEffects {
   readonly consume?: Readonly<
     Record<string, (receiver: any, args: readonly unknown[]) => void>
   >;
+  /**
+   * What a member that does not consume its receiver deletes among its
+   * arguments: a cache that reuses its result calls it (as
+   * `OperationRequest.consume`) so the caller sees the same deletions.
+   */
+  readonly releases?: Readonly<
+    Record<string, (receiver: any, args: readonly unknown[]) => void>
+  >;
   /** State of a builder that has not drawn anything yet. */
   readonly freshState?: (receiver: any) => readonly unknown[] | undefined;
 }
@@ -119,6 +127,21 @@ const freshSketcher = (sketcher: any): readonly unknown[] | undefined =>
   sketcher.pendingEdges.length === 0 && !sketcher._mirrorWire
     ? ["Sketcher", sketcher.plane, sketcher.pointer, sketcher.firstPoint]
     : undefined;
+
+/**
+ * `fillet` and `chamfer` delete the finder of a `{ filter, radius }` config
+ * unless it says `keep`.
+ */
+const releaseRadiusFinder = (_receiver: unknown, args: readonly unknown[]) => {
+  const config = args[0] as { filter?: { delete(): void }; keep?: boolean };
+  if (
+    config !== null &&
+    typeof config === "object" &&
+    config.filter &&
+    !config.keep
+  )
+    config.filter.delete();
+};
 
 /** Deletes the wires of a compound sketch's sketches. */
 const deleteSketchWires = (receiver: CompoundSketch): void =>
@@ -219,6 +242,7 @@ export const classEffects = (): readonly ClassEffects[] => [
     unrouted: ["meshShape"],
     finderArgs: { fillet: [1], chamfer: [1], shell: [1], draft: [1] },
     deterministicErrors: ["fillet", "chamfer", "shell", "draft"],
+    releases: { fillet: releaseRadiusFinder, chamfer: releaseRadiusFinder },
   },
   {
     target: Sketch,
@@ -595,6 +619,18 @@ export const finderClauses = {
 } as const;
 
 /**
+ * Exported classes whose constructor is routed as an operation, `new <Class>`
+ * (see `routeConstructor`). Each wraps the values it is given and makes no
+ * kernel value: the operation always runs (`mutates`, no receiver) and only
+ * gives the new object an identity a cache can key what it later makes from.
+ */
+export const ROUTED_CONSTRUCTORS = [
+  "Sketch",
+  "CompoundSketch",
+  "Sketches",
+] as const;
+
+/**
  * Exported functions routed under their own name. operationCache.ts maps each
  * to its implementation; index.ts exports the routed versions.
  */
@@ -735,7 +771,7 @@ export const functionEffects: Readonly<Record<string, FunctionEffects>> =
         // Configuration and memory helpers.
         "getOC setOC getManifold setManifold loadFont getFont localGC GCWithScope GCWithObject ocScope withOcScope " +
         // The seam.
-        "setOperationCache getOperationCache bypassOperationCache elementOrdinals"
+        "setOperationCache getOperationCache bypassOperationCache elementOrdinals finderClauseLog"
     ),
   ]);
 })();

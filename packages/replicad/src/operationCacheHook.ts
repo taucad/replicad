@@ -18,7 +18,10 @@ import type { TopoDS_Shape } from "replicad-opencascadejs";
  *   arguments). A cache that reuses a result calls `consume` so the caller
  *   sees the same deletions as when the operation runs.
  * - `mutates`: the operation changes its receiver (pens, sketchers, finders,
- *   setters). It always runs; the receiver's identity advances.
+ *   setters). It always runs; the receiver's identity advances. A routed
+ *   constructor (`new Sketch`, op `new <Class>`, no receiver) is `mutates`
+ *   too: it wraps its arguments and takes them over, so it always runs, and
+ *   its result's identity is the call.
  * - `alias`: the result is a new handle on the receiver's geometry (`clone`).
  */
 export type OperationEffect = "pure" | "consumes" | "mutates" | "alias";
@@ -29,7 +32,8 @@ export type OperationEffect = "pure" | "consumes" | "mutates" | "alias";
  */
 export interface OperationRequest<T> {
   /**
-   * `Class.method`, `set:Class.property` or the exported function name. The
+   * `Class.method`, `set:Class.property`, `new Class` for a routed
+   * constructor, or the exported function name. The
    * class part names the table entry (`Shape` for every shape class, `Pen`
    * for every 2D pen).
    */

@@ -96,12 +96,16 @@ const surfaceProblems = (): string[] => {
       ...Object.keys(entry.finderArgs ?? {}),
       ...(entry.deterministicErrors ?? []),
       ...Object.keys(entry.consume ?? {}),
+      ...Object.keys(entry.releases ?? {}),
     ])
       if (!(key in entry.members))
         problems.push(`${name}.${key}: configured but not in the table`);
     for (const key of Object.keys(entry.consume ?? {}))
       if (entry.members[key] !== "consumes")
         problems.push(`${name}.${key}: custom consume on a non-consuming member`);
+    for (const key of Object.keys(entry.releases ?? {}))
+      if (entry.members[key] === "consumes")
+        problems.push(`${name}.${key}: releases on a consuming member`);
   }
   const exportedPrototypeSet = new Set(exportedPrototypes());
   for (const entry of table)

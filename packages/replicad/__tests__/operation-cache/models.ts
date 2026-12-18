@@ -6,6 +6,14 @@
  */
 import { createHash } from "node:crypto";
 import {
+  assembleWire,
+  CompoundSketch,
+  drawParametricFunction,
+  EdgeFinder,
+  FaceFinder,
+  makeLine,
+  Sketch,
+  sketchParametricFunction,
   makeBaseBox,
   makeBox,
   makeCylinder,
@@ -322,3 +330,55 @@ export const fingerprint = (shapes: readonly AnyShape[]): string[] =>
 
 export const deleteAll = (shapes: readonly { delete(): void }[]) =>
   shapes.forEach((shape) => shape.delete());
+
+/**
+ * The replay gaps of the first corpus census: a sketch and a compound sketch
+ * made with their constructors, finders passed as instances in an options
+ * object, and parametric functions whose kernel step follows the sampled
+ * points.
+ */
+export const replayGaps = (p: {
+  size: number;
+  height: number;
+  radius: number;
+  amplitude: number;
+}) => {
+  const wire = assembleWire([
+    makeLine([0, 0, 0], [p.size, 0, 0]),
+    makeLine([p.size, 0, 0], [p.size, p.size, 0]),
+    makeLine([p.size, p.size, 0], [0, 0, 0]),
+  ]);
+  const sketch = new Sketch(wire);
+  const prism = sketch.extrude(p.height) as Shape3D;
+
+  const outer = drawRectangle(p.size * 2, p.size * 2).sketchOnPlane(
+    "XY",
+    20
+  ) as Sketch;
+  const hole = drawCircle(p.size / 3).sketchOnPlane("XY", 20) as Sketch;
+  const plate = new CompoundSketch([outer, hole]).extrude(2) as Shape3D;
+
+  const cup = makeBaseBox(30, 20, p.height)
+    .translate(60, 0, 0)
+    .fillet({ radius: p.radius, filter: new EdgeFinder().inDirection("Z") })
+    .shell({ thickness: 1, filter: new FaceFinder().inPlane("XY", p.height) });
+
+  const wave = (
+    drawParametricFunction(
+      (t) => [t * 40, p.amplitude * Math.sin(t * Math.PI)],
+      { pointsCount: 50, closeShape: true }
+    ).sketchOnPlane("XY", -30) as Sketch
+  ).extrude(3) as Shape3D;
+
+  const path = sketchParametricFunction(
+    (t) => [20 * Math.cos((t * Math.PI) / 2), p.amplitude * Math.sin((t * Math.PI) / 2)],
+    { plane: "XZ", origin: [0, -60, 0] } as any,
+    { pointsCount: 30 }
+  );
+  const pipe = (path as any).sweepSketch(
+    (plane: any) => sketchCircle(1, { plane }),
+    { frenet: true }
+  ) as Shape3D;
+
+  return [prism, plate, cup, wave, pipe];
+};

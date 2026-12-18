@@ -38,15 +38,19 @@ import {
 } from "./operationCacheHook";
 import {
   classEffects,
+  finderClauses,
   functionEffects,
+  ROUTED_CONSTRUCTORS,
   ROUTED_FUNCTION_NAMES,
   type ClassEffects,
   type FunctionEffects,
 } from "./operationEffects";
 import { Shape, isShape3D, isWire } from "./shapes";
 import { Finder } from "./finders/definitions";
+import { Finder3d } from "./finders/generic3dfinder";
 import { EdgeFinder } from "./finders/edgeFinder";
 import { FaceFinder } from "./finders/faceFinder";
+import { CornerFinder } from "./finders/cornerFinder";
 import * as shapeHelpers from "./shapeHelpers";
 import { makeBaseBox } from "./shortcuts";
 import * as addThickness from "./addThickness";
@@ -156,7 +160,7 @@ const instrumentClass = (definition: ClassEffects, tracing: boolean): void => {
         effect === "consumes"
           ? definition.consume?.[key] ??
             ((receiver: { delete(): void }) => deleteReceiver(receiver))
-          : undefined;
+          : definition.releases?.[key];
       const freshState = definition.freshState;
       const routed = function (this: object, ...args: unknown[]): unknown {
         // Traced scalars become plain values here, before `compute` closes
@@ -292,6 +296,114 @@ const instrumentFinders = (): void => {
   restores.push(() => Object.defineProperty(prototype, "find", descriptor));
 };
 
+/** One clause user code called on a finder: its name and its arguments. */
+export type FinderClause = readonly [name: string, args: readonly unknown[]];
+
+/**
+ * Clause logs of finder instances, kept while a cache is installed. `false`
+ * once the finder took a predicate (`when`), a clause threw or it was deleted.
+ */
+const clauseLogs = new WeakMap<object, FinderClause[] | false>();
+/** Clause calls running: a clause that calls another logs only itself. */
+let clauseDepth = 0;
+
+type FinderState = {
+  filters: readonly unknown[];
+  _resources: unknown;
+};
+
+/** The log of a finder: as kept, or empty for a finder no clause has changed. */
+const currentLog = (finder: object): FinderClause[] | false => {
+  const log = clauseLogs.get(finder);
+  if (log !== undefined) return log;
+  const state = finder as unknown as Partial<FinderState>;
+  return Array.isArray(state.filters) &&
+    state.filters.length === 0 &&
+    state._resources != null
+    ? []
+    : false;
+};
+
+/**
+ * Records the clauses called on finder instances while a cache is installed
+ * (see {@link finderClauseLog}). Installed innermost, so a tracing cache's
+ * resolution runs first and the log holds the values the clauses ran with.
+ */
+const instrumentFinderClauses = (): void => {
+  const clauses = new Set<string>([
+    ...finderClauses.value,
+    ...finderClauses.combinator,
+  ]);
+  const predicates = new Set<string>(finderClauses.predicate);
+  for (const target of [Finder, Finder3d, EdgeFinder, FaceFinder, CornerFinder]) {
+    const prototype = target.prototype as unknown as Record<string, unknown>;
+    for (const key of Object.getOwnPropertyNames(prototype)) {
+      const descriptor = Object.getOwnPropertyDescriptor(prototype, key)!;
+      if (typeof descriptor.value !== "function") continue;
+      const original = descriptor.value as (...args: unknown[]) => unknown;
+      let value: (this: object, ...args: unknown[]) => unknown;
+      if (clauses.has(key) || predicates.has(key)) {
+        value = function (this: object, ...args: unknown[]): unknown {
+          if (clauseDepth > 0) return original.apply(this, args);
+          const log = currentLog(this);
+          clauseDepth += 1;
+          let result: unknown;
+          try {
+            result = original.apply(this, args);
+          } catch (error) {
+            clauseLogs.set(this, false);
+            throw error;
+          } finally {
+            clauseDepth -= 1;
+          }
+          if (log === false || predicates.has(key)) clauseLogs.set(this, false);
+          else {
+            log.push([key, args.map((arg) => (Array.isArray(arg) ? [...arg] : arg))]);
+            clauseLogs.set(this, log);
+          }
+          return result;
+        };
+      } else if (key === "clone") {
+        value = function (this: object, ...args: unknown[]): unknown {
+          const copy = original.apply(this, args);
+          if (copy !== null && typeof copy === "object") {
+            const log = currentLog(this);
+            clauseLogs.set(copy, log === false ? false : [...log]);
+          }
+          return copy;
+        };
+      } else if (key === "delete") {
+        value = function (this: object, ...args: unknown[]): unknown {
+          clauseLogs.set(this, false);
+          return original.apply(this, args);
+        };
+      } else continue;
+      Object.defineProperty(prototype, key, { ...descriptor, value });
+      restores.push(() => Object.defineProperty(prototype, key, descriptor));
+    }
+  }
+};
+
+/**
+ * The clauses user code called on a finder instance, in order, for a cache
+ * that describes a finder passed inside an argument
+ * (`fillet({ filter: new EdgeFinder().inDirection("Z"), radius })`) by its
+ * clauses instead of its object identity. Arguments are as the clauses ran
+ * with them; a combinator's arguments are its finder callbacks.
+ *
+ * `undefined` when the clauses cannot describe the finder: it is not a
+ * finder, it took a predicate (`when`), a clause threw, it was deleted, or it
+ * was changed while no cache was installed (clauses are recorded only while
+ * one is).
+ */
+export const finderClauseLog = (
+  finder: unknown
+): readonly FinderClause[] | undefined => {
+  if (!(finder instanceof Finder)) return undefined;
+  const log = currentLog(finder);
+  return log === false ? undefined : log;
+};
+
 /**
  * Installs an operation cache, or removes it with `undefined`, and returns the
  * one installed before.
@@ -319,6 +431,7 @@ export function setOperationCache(
     restores = [];
     if (wanted) {
       const tracing = wanted === "tracing";
+      instrumentFinderClauses();
       classEffects().forEach((definition) =>
         instrumentClass(definition, tracing)
       );
@@ -406,14 +519,36 @@ export const traceFunction = <F extends (...args: any[]) => any>(
  * an instance's `constructor` is the class. With no tracing cache it
  * constructs with the same arguments.
  *
+ * The classes in `ROUTED_CONSTRUCTORS` wrap the values they are given without
+ * making a kernel value (`new Sketch(wire)`, `new CompoundSketch(sketches)`).
+ * With any cache installed, `new <op>(...)` from user code reaches
+ * `OperationCache.operation` as the operation `new <op>`: effect `mutates`
+ * with no receiver, so it always runs and a cache can identify the new object
+ * by the call. With no cache it constructs with the same arguments.
+ *
  * @ignore Exported for tests.
  */
 export const routeConstructor = <C extends abstract new (...args: any) => any>(
   op: string,
   target: C
-): C =>
-  new Proxy(target, {
+): C => {
+  const operation = (ROUTED_CONSTRUCTORS as readonly string[]).includes(op);
+  const proxy: C = new Proxy(target, {
     construct(constructor, args, newTarget) {
+      // A routed operation (see ROUTED_CONSTRUCTORS): with any cache
+      // installed, `new <op>` from user code reaches it as an operation of its
+      // arguments. A subclass constructs as before.
+      if (operation && newTarget === proxy && getOperationCache()) {
+        const resolved = _resolveArgs(`new ${op}`, args) as unknown[];
+        return _runOperation({
+          op: `new ${op}`,
+          effect: "mutates",
+          receiver: undefined,
+          args,
+          resolved,
+          compute: () => Reflect.construct(constructor, resolved, newTarget),
+        });
+      }
       if (!_tracingUserCall())
         return Reflect.construct(constructor, args, newTarget);
       const resolved = _resolveArgs(`new ${op}`, args) as unknown[];
@@ -422,6 +557,8 @@ export const routeConstructor = <C extends abstract new (...args: any) => any>(
       );
     },
   });
+  return proxy;
+};
 
 const implementations = {
   ...shapeHelpers,

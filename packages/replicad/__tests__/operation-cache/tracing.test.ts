@@ -940,18 +940,28 @@ describe("W23 inert without a tracer", () => {
       Object.getOwnPropertyDescriptor(VectorClass.prototype, "x")!.get,
       Object.getOwnPropertyDescriptor(
         replicad.EdgeFinder.prototype,
-        "inPlane"
+        "shouldKeep"
       )!.value,
     ];
+    const clause = Object.getOwnPropertyDescriptor(
+      replicad.EdgeFinder.prototype,
+      "inPlane"
+    )!.value;
     setOperationCache(cache);
     expect([
       VectorClass.prototype.add,
       Object.getOwnPropertyDescriptor(VectorClass.prototype, "x")!.get,
       Object.getOwnPropertyDescriptor(
         replicad.EdgeFinder.prototype,
-        "inPlane"
+        "shouldKeep"
       )!.value,
     ]).toEqual(before);
+    // Finder clauses are logged for `finderClauseLog` with any cache, and
+    // restored with it.
+    expect(
+      Object.getOwnPropertyDescriptor(replicad.EdgeFinder.prototype, "inPlane")!
+        .value
+    ).not.toBe(clause);
     const shapes = corpus({ width: 60, hole: 4, angle: 0 });
     expect(resolved.length).toBeGreaterThan(50);
     expect(resolved.every(Boolean)).toBe(true);
@@ -962,6 +972,10 @@ describe("W23 inert without a tracer", () => {
     expect(VectorClass.prototype.add).toBe(before[0]);
     setOperationCache(undefined);
     expect(VectorClass.prototype.add).toBe(before[0]);
+    expect(
+      Object.getOwnPropertyDescriptor(replicad.EdgeFinder.prototype, "inPlane")!
+        .value
+    ).toBe(clause);
     deleteAll(shapes);
   });
 

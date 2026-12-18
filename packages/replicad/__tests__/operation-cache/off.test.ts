@@ -12,7 +12,11 @@ import {
   type OperationRequest,
 } from "../../src/index";
 import * as shapeHelpers from "../../src/shapeHelpers";
-import { classEffects, ROUTED_FUNCTION_NAMES } from "../../src/operationEffects";
+import {
+  classEffects,
+  finderClauses,
+  ROUTED_FUNCTION_NAMES,
+} from "../../src/operationEffects";
 import { routeFunction } from "../../src/operationCache";
 import { corpus, deleteAll, finderClosure } from "./models";
 import { createTestCache } from "./testCache";
@@ -147,6 +151,20 @@ describe("I2 / G-E6 zero hook work when off", () => {
         void effect;
         expected.add(`${name}.${key}`);
       }
+    }
+    // Logged for `finderClauseLog`: finder clauses, `clone` and `delete`.
+    const logged = new Set<string>([
+      ...finderClauses.value,
+      ...finderClauses.combinator,
+      ...finderClauses.predicate,
+      "clone",
+      "delete",
+    ]);
+    for (const entry of classEffects()) {
+      if (entry.op !== "Finder") continue;
+      const name = (entry.target.prototype as object).constructor.name;
+      for (const member of Object.keys(entry.members))
+        if (logged.has(member)) expected.add(`${name}.${member}`);
     }
     expect(installed).toEqual([...expected].sort());
 
