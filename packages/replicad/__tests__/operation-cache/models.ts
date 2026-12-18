@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import {
   assembleWire,
   CompoundSketch,
+  Drawing,
   drawParametricFunction,
   EdgeFinder,
   FaceFinder,
@@ -358,6 +359,14 @@ export const replayGaps = (p: {
   const hole = drawCircle(p.size / 3).sketchOnPlane("XY", 20) as Sketch;
   const plate = new CompoundSketch([outer, hole]).extrude(2) as Shape3D;
 
+  // An empty drawing made with its constructor, then fused into.
+  let cells = new Drawing();
+  for (const x of [0, 8, 16])
+    cells = cells.fuse(drawRectangle(6, p.size / 2).translate(x, 0));
+  const tiles = (cells.sketchOnPlane("XY", -60) as Sketch).extrude(
+    1
+  ) as Shape3D;
+
   const cup = makeBaseBox(30, 20, p.height)
     .translate(60, 0, 0)
     .fillet({ radius: p.radius, filter: new EdgeFinder().inDirection("Z") })
@@ -380,5 +389,5 @@ export const replayGaps = (p: {
     { frenet: true }
   ) as Shape3D;
 
-  return [prism, plate, cup, wave, pipe];
+  return [prism, plate, cup, wave, pipe, tiles];
 };

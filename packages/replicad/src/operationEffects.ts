@@ -622,12 +622,14 @@ export const finderClauses = {
  * Exported classes whose constructor is routed as an operation, `new <Class>`
  * (see `routeConstructor`). Each wraps the values it is given and makes no
  * kernel value: the operation always runs (`mutates`, no receiver) and only
- * gives the new object an identity a cache can key what it later makes from.
+ * gives the new object an identity a cache can key what it later makes from
+ * (`new Drawing().fuse(...)`, `new Sketch(wire).extrude(...)`).
  */
 export const ROUTED_CONSTRUCTORS = [
   "Sketch",
   "CompoundSketch",
   "Sketches",
+  "Drawing",
 ] as const;
 
 /**

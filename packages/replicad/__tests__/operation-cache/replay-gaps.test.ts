@@ -1,14 +1,16 @@
 /**
  * The replay gaps a resident cache could not key in the first corpus census:
- * constructors of sketches (`new Sketch`, `new CompoundSketch`), finder
- * instances passed in options (`fillet({ filter: new EdgeFinder()... })`)
- * and the kernel step of parametric functions. Each is keyed now, every step
- * equals reuse off, and a revisit is all hits.
+ * objects made with their constructors (`new Sketch`, `new CompoundSketch`,
+ * `new Drawing`), finder instances passed in options
+ * (`fillet({ filter: new EdgeFinder()... })`) and the kernel step of
+ * parametric functions. Each is keyed now, every step equals reuse off, and a
+ * revisit is all hits.
  */
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   bypassOperationCache,
   CompoundSketch,
+  Drawing,
   drawParametricFunction,
   EdgeFinder,
   FaceFinder,
@@ -102,11 +104,12 @@ describe("replay gaps with a resident cache", () => {
 });
 
 describe("routed constructors", () => {
-  test("new Sketch, CompoundSketch and Sketches reach the cache as operations of their arguments", () => {
+  test("new Sketch, CompoundSketch, Sketches and Drawing reach the cache as operations of their arguments", () => {
     expect([...ROUTED_CONSTRUCTORS]).toEqual([
       "Sketch",
       "CompoundSketch",
       "Sketches",
+      "Drawing",
     ]);
     const { cache, operations } = recordingCache();
     setOperationCache(cache);
@@ -117,11 +120,14 @@ describe("routed constructors", () => {
     ]);
     const sketch = new Sketch(wire);
     const compound = new CompoundSketch([sketchRectangle(20, 20)]);
+    const empty = new Drawing();
     const made = operations.filter(({ op }) => op.startsWith("new "));
     expect(made.map(({ op, effect, receiver }) => [op, effect, receiver])).toEqual([
       ["new Sketch", "mutates", undefined],
       ["new CompoundSketch", "mutates", undefined],
+      ["new Drawing", "mutates", undefined],
     ]);
+    expect(empty).toBeInstanceOf(Drawing);
     expect(made[0].args[0]).toBe(wire);
     expect(sketch).toBeInstanceOf(SketchClass);
     expect(sketch.wire).toBe(wire);
