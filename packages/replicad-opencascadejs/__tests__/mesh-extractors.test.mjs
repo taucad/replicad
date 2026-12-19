@@ -411,6 +411,51 @@ for (const runtime of runtimes) {
     }
   );
 
+  // BRepMesh meshes a face from its wires, so a face with none (a whole
+  // torus unified into one face) got no triangle and vanished from the mesh.
+  variantTest("a face with no wire is meshed over its whole surface", async () => {
+    const oc = await init();
+    const shape = oc.BRepToolsWrapper.Read(
+      readFileSync(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "fixtures/face-table/torus-no-wire.brep"
+        ),
+        "utf8"
+      )
+    );
+    const faceResult = oc.ReplicadMeshExtractor.extract(
+      shape,
+      TOLERANCE,
+      ANGULAR_TOLERANCE,
+      false
+    );
+
+    try {
+      const faceMesh = readFaceMesh(oc, faceResult);
+      expect(faceMesh.groups.length).toBe(3);
+      expect(faceMesh.groups[2]).toBe(expectedFaceIds(oc, shape)[0]);
+      // The fixture's torus: centre (0, -68.8, 0), axis y, radii 18 and 0.8.
+      expect(faceMesh.groups[1]).toBe(faceMesh.triangles.length);
+      expect(faceMesh.triangles.length).toBeGreaterThan(300);
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (let index = 0; index < faceMesh.vertices.length; index += 3) {
+        const [x, y, z] = faceMesh.vertices.slice(index, index + 3);
+        const ring = Math.hypot(x, z) - 18;
+        expect(Math.abs(Math.hypot(ring, y + 68.8) - 0.8)).toBeLessThan(1e-4);
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
+      }
+      // The whole tube, not a part of it.
+      expect(maxY - minY).toBeGreaterThan(1.5);
+      expect(faceMesh.normals.length).toBe(faceMesh.vertices.length);
+    } finally {
+      faceResult.delete();
+      shape.delete();
+    }
+  });
+
   variantTest(
     "located face edges follow triangulation nodes in the face location",
     async () => {
