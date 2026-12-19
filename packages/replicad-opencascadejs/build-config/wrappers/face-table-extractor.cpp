@@ -1242,11 +1242,12 @@ inline bool moveEnd(TrimCurve& curve, const Point2& p, bool atEnd) {
 //     each emitted once it spans more than the tolerance, so a chord is never
 //     degenerate itself; the chords' largest distance from the dropped
 //     curves on the surface is added to `trimApproximationMm`.
-//   - A gap above the tolerance where two edges meet is closed with a line
-//     when the two ends are within the 3D tolerance the kernel allows there
-//     (twice the largest of the vertex's and the two edges' tolerances).
-//     Otherwise it is left open, so the table is refused, and reported as a
-//     diagnostics line.
+//   - A gap above the tolerance is closed with a line when every point of
+//     that line is within the 3D tolerance the kernel allows there (twice the
+//     largest of the shared vertex's and the two edges' tolerances) of the
+//     previous end on the surface; sampling the line keeps a jump across a
+//     seam, whose ends coincide in 3D, open. Otherwise it is left open, so
+//     the table is refused, and reported as a diagnostics line.
 //   - A gap at most the tolerance but more than half of it is closed by
 //     moving the next curve's start (or the previous curve's end, when the
 //     next is an arc) onto the previous end, so f32 rounding of the words
@@ -1303,8 +1304,13 @@ inline bool conformLoop(std::vector<TrimCurve>& curves, const std::vector<int>& 
   // The dropped curves since the anchor are now stood in for by the segment
   // from the anchor to `to`: their distance from it is the approximation.
   auto settleRun = [&](const Point2& to) {
+    // kTrimSamples interior points and the end of each dropped curve (PA-1
+    // S3: at least 8 samples an approximated piece).
     for (const TrimCurve* curve : run)
-      for (double tau : {0.5, 1.0}) chordError = std::max(chordError, offChord(trimPoint(*curve, tau), anchor, to));
+      for (int i = 1; i <= kTrimSamples + 1; i++) {
+        const double tau = static_cast<double>(i) / (kTrimSamples + 1);
+        chordError = std::max(chordError, offChord(trimPoint(*curve, tau), anchor, to));
+      }
     run.clear();
   };
   auto emitChord = [&](const Point2& to, int edge) {
@@ -1322,27 +1328,47 @@ inline bool conformLoop(std::vector<TrimCurve>& curves, const std::vector<int>& 
       return;
     }
     if (!exceeds(anchor, next, 1.001)) {
-      settleRun(next);
       if (moveEnd(*nextCurve, anchor, false) || (!out.empty() && moveEnd(out.back(), next, true))) {
+        settleRun(next);
         stats.loopGapsClosed++;
+        return;
       }
-      return;
+      // Two arcs: neither end is free. Within the tolerance the join holds;
+      // above it (by at most 0.1 %) a line closes it, as for any other gap.
+      if (!exceeds(anchor, next, 1.0)) {
+        settleRun(next);
+        return;
+      }
     }
-    if (lastEdge != nextEdge) {
+    // The gap from `lastEnd` (the kernel's end of the previous trim) to
+    // `next` is closed with a line only when the kernel allows it there: the
+    // line's points stay within twice the largest of the shared vertex's and
+    // the two edges' tolerances of the previous end on the surface. Sampling
+    // the line, not only its ends, keeps a jump across a seam or a period,
+    // whose ends coincide in 3D, open. Applied within one edge too, so a
+    // single-edge loop that does not close stays open.
+    {
       const TopoDS_Edge& a = loopEdges[lastEdge];
       const TopoDS_Edge& b = loopEdges[nextEdge];
-      const TopoDS_Vertex vertex = TopExp::LastVertex(a, true);
+      TopoDS_Vertex vertex;
+      if (!TopExp::CommonVertex(a, b, vertex)) vertex = TopExp::LastVertex(a, true);
       double allowed = std::max(BRep_Tool::Tolerance(a), BRep_Tool::Tolerance(b));
       if (!vertex.IsNull()) allowed = std::max(allowed, BRep_Tool::Tolerance(vertex));
       allowed = 2 * allowed + 1e-7;
-      const double gap = vlen(vsub(onSurface(lastEnd), onSurface(next)));
+      const Vec3 from = onSurface(lastEnd);
+      double gap = 0;
+      for (double s : {0.25, 0.5, 0.75, 1.0}) {
+        const Point2 p{lastEnd[0] + (next[0] - lastEnd[0]) * s, lastEnd[1] + (next[1] - lastEnd[1]) * s};
+        gap = std::max(gap, vlen(vsub(onSurface(p), from)));
+      }
       if (gap > allowed) {
         settleRun(next);
-        stats.failures.push_back(where + ": trims of two edges " + std::to_string(gap) +
-                                 " mm apart, above their tolerance " + std::to_string(allowed) + " mm; loop left open");
+        stats.failures.push_back(where + ": trims " + std::to_string(gap) + " mm apart, above the tolerance " +
+                                 std::to_string(allowed) + " mm there; loop left open");
         return;
       }
-      stats.loopGapsClosed++;
+      // A run within one edge is bridged by its chord, not a gap.
+      if (lastEdge != nextEdge || run.empty()) stats.loopGapsClosed++;
     }
     emitChord(next, nextEdge);
   };
