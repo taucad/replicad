@@ -14,6 +14,7 @@ import { Face } from "../shapes";
 import { Point2D } from "../lib2d";
 import { ocScope } from "../register";
 import { _resolveReturn, _runStep, _stepWanted } from "../operationCacheHook";
+import { _libraryMade, _plainCopy } from "../libraryObjects";
 import { roundedRectangleBlueprint } from "../blueprints/cannedBlueprints";
 
 export interface PlaneConfig {
@@ -219,15 +220,20 @@ export const sketchParametricFunction = (
     );
 
     const stepSize = (stop - start) / pointsCount;
-    const samples = [...Array(pointsCount + 1).keys()].map((t) =>
-      _resolveReturn("sketchParametricFunction", func(start + t * stepSize))
+    // Each sample is read once, into a copy the step keys and the kernel
+    // uses; so is the approximation (the default one included).
+    const samples = _libraryMade(
+      [...Array(pointsCount + 1).keys()].map((t) =>
+        _plainCopy(
+          _resolveReturn("sketchParametricFunction", func(start + t * stepSize))
+        )
+      )
     );
+    const config = _plainCopy(approximationConfig);
 
     const build = () => {
       const points = samples.map((point) => r(plane.toWorldCoords(point)));
-      const wire = assembleWire([
-        r(makeBSplineApproximation(points, approximationConfig)),
-      ]);
+      const wire = assembleWire([r(makeBSplineApproximation(points, config))]);
 
       return new Sketch(wire, {
         defaultOrigin: plane.origin,
@@ -239,7 +245,7 @@ export const sketchParametricFunction = (
     return _runStep({
       op: "sketchParametricFunction",
       receiver: undefined,
-      values: () => [samples, plane, approximationConfig],
+      values: () => _libraryMade([samples, plane, config]),
       compute: build,
     });
   } finally {

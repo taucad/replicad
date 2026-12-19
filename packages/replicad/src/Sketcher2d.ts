@@ -2,6 +2,7 @@ import Sketch from "./sketches/Sketch";
 import { DEG2RAD, RAD2DEG } from "./constants.js";
 import { ocScope } from "./register.js";
 import { getOC } from "./oclib.js";
+import { _libraryMade } from "./libraryObjects";
 import { assembleWire } from "./shapeHelpers";
 import { Edge, Face, Wire } from "./shapes";
 import {
@@ -71,7 +72,8 @@ export class BaseSketcher2d {
     this.firstPoint = origin;
     this._nextCorner = null;
 
-    this.pendingCurves = [];
+    this.pendingCurves = _libraryMade([]);
+    _libraryMade(this);
   }
 
   protected _convertToUV([x, y]: Point2D): Point2D {

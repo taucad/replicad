@@ -1,6 +1,7 @@
 import { AxisName, Vector } from "../geom";
 import { Face, Edge } from "../shapes";
 import type { Deletable } from "../register";
+import { _libraryMade } from "../libraryObjects";
 
 /**
  * Kernel values a finder's filters use (directions, planes, distance
@@ -69,6 +70,7 @@ export abstract class Finder<Type, FilterType> {
   constructor() {
     this.filters = [];
     constructedFinders.add(this);
+    _libraryMade(this);
   }
 
   /**

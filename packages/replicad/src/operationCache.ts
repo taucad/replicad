@@ -21,6 +21,7 @@
  */
 import type { TopoDS_Shape } from "replicad-opencascadejs";
 import {
+  _currentOperation,
   _holdsNumber,
   _isModelled,
   _isTracingCache,
@@ -45,7 +46,8 @@ import {
   type ClassEffects,
   type FunctionEffects,
 } from "./operationEffects";
-import { Face, Shape, isShape3D, isWire } from "./shapes";
+import { Edge, Face, Shape, isShape3D, isWire } from "./shapes";
+import { WrappingObj } from "./register";
 import {
   Finder,
   PLANE_TO_DIR,
@@ -53,6 +55,7 @@ import {
 } from "./finders/definitions";
 import { Plane, Vector } from "./geom";
 import { Finder3d } from "./finders/generic3dfinder";
+import { isLibraryObject } from "./libraryObjects";
 import { EdgeFinder } from "./finders/edgeFinder";
 import { FaceFinder } from "./finders/faceFinder";
 import { CornerFinder } from "./finders/cornerFinder";
@@ -80,6 +83,23 @@ type Restore = () => void;
 let restores: Restore[] = [];
 /** What is installed on the prototypes: nothing, routing, or routing and tracing. */
 let installed: "routing" | "tracing" | undefined;
+
+/**
+ * Intrinsics the finder clause wrappers and checks use, taken when this module
+ * loads, before any model runs: a model that replaces `Function.prototype.apply`
+ * or `WeakMap.prototype.get` later does not reach them. Their originals are
+ * also watched (see {@link takeMembers}), so such a replacement voids every
+ * log, since the library itself uses them while it selects.
+ */
+const { apply, ownKeys } = Reflect;
+const { getOwnPropertyDescriptor, getPrototypeOf } = Object;
+const { isArray } = Array;
+const weakMapGet = WeakMap.prototype.get;
+const weakMapSet = WeakMap.prototype.set;
+const setHas = Set.prototype.has;
+const setAdd = Set.prototype.add;
+const setDelete = Set.prototype.delete;
+const arraySlice = Array.prototype.slice;
 
 const deleteReceiver = (receiver: { delete(): void }): void =>
   receiver.delete();
@@ -124,10 +144,10 @@ const userMember = (
   reads: boolean
 ) =>
   function (this: object, ...args: unknown[]): unknown {
-    if (!_tracingUserCall()) return original.apply(this, args);
-    if (_isModelled(op)) return _libraryCall(() => original.apply(this, args));
+    if (!_tracingUserCall()) return apply(original, this, args);
+    if (_isModelled(op)) return _libraryCall(() => apply(original, this, args));
     const resolved = _resolveArgs(op, args) as unknown[];
-    const value = _libraryCall(() => original.apply(this, resolved));
+    const value = _libraryCall(() => apply(original, this, resolved));
     return closeRead(op, this, value, reads);
   };
 
@@ -139,14 +159,14 @@ const instrumentClass = (definition: ClassEffects, tracing: boolean): void => {
   const unrouted = new Set(definition.unrouted ?? []);
 
   const replace = (key: string, descriptor: PropertyDescriptor): void => {
-    const original = Object.getOwnPropertyDescriptor(prototype, key)!;
+    const original = getOwnPropertyDescriptor(prototype, key)!;
     Object.defineProperty(prototype, key, descriptor);
     restores.push(() => Object.defineProperty(prototype, key, original));
   };
 
   for (const key of Object.getOwnPropertyNames(prototype)) {
     if (key === "constructor" || key.startsWith("_")) continue;
-    const descriptor = Object.getOwnPropertyDescriptor(prototype, key)!;
+    const descriptor = getOwnPropertyDescriptor(prototype, key)!;
     const op = `${definition.op}.${key}`;
     const reads = GEOMETRY_READS.has(key);
 
@@ -180,7 +200,7 @@ const instrumentClass = (definition: ClassEffects, tracing: boolean): void => {
           finderArgs,
           deterministicErrors,
           freshState: freshState && (() => freshState(this)),
-          compute: () => original.apply(this, resolved),
+          compute: () => apply(original, this, resolved),
           consume: consumeMember && (() => consumeMember(this, resolved)),
         });
         return reads ? _readValue(op, this, value) : value;
@@ -195,7 +215,7 @@ const instrumentClass = (definition: ClassEffects, tracing: boolean): void => {
     if (get && kind) {
       const getter = get;
       get = function (this: object): unknown {
-        const elements = getter.call(this) as object[];
+        const elements = apply(getter, this, []) as object[];
         _topLevelCache()?.elements(this, kind, elements, () =>
           bypassOperationCache(() =>
             elementOrdinals(
@@ -219,7 +239,7 @@ const instrumentClass = (definition: ClassEffects, tracing: boolean): void => {
           effect,
           receiver: this,
           args: [],
-          compute: () => getter.call(this),
+          compute: () => apply(getter, this, []),
           consume: consumeGetter && (() => consumeGetter(this, [])),
         });
       };
@@ -231,8 +251,8 @@ const instrumentClass = (definition: ClassEffects, tracing: boolean): void => {
       const getter = get;
       const getOp = `get:${op}`;
       get = function (this: object): unknown {
-        if (!_tracingUserCall()) return getter.call(this);
-        const value = _libraryCall(() => getter.call(this));
+        if (!_tracingUserCall()) return apply(getter, this, []);
+        const value = _libraryCall(() => apply(getter, this, []));
         return _isModelled(getOp) ? value : closeRead(getOp, this, value, reads);
       };
       changed = true;
@@ -249,7 +269,7 @@ const instrumentClass = (definition: ClassEffects, tracing: boolean): void => {
           receiver: this,
           args: [value],
           resolved,
-          compute: () => setter.call(this, resolved[0]),
+          compute: () => apply(setter, this, [resolved[0]]),
         });
       };
       changed = true;
@@ -257,9 +277,9 @@ const instrumentClass = (definition: ClassEffects, tracing: boolean): void => {
       const setter = set;
       const setOp = `set:${op}`;
       set = function (this: object, value: unknown): void {
-        if (!_tracingUserCall()) return setter.call(this, value);
+        if (!_tracingUserCall()) return apply(setter, this, [value]);
         const [resolved] = _resolveArgs(setOp, [value]);
-        _libraryCall(() => setter.call(this, resolved));
+        _libraryCall(() => apply(setter, this, [resolved]));
       };
       changed = true;
     }
@@ -269,10 +289,10 @@ const instrumentClass = (definition: ClassEffects, tracing: boolean): void => {
 
 const instrumentFinders = (): void => {
   const prototype = Finder.prototype as unknown as Record<string, unknown>;
-  const descriptor = Object.getOwnPropertyDescriptor(prototype, "find")!;
+  const descriptor = getOwnPropertyDescriptor(prototype, "find")!;
   const original = descriptor.value as (...args: unknown[]) => unknown;
   const routed = function (this: object, ...args: unknown[]): unknown {
-    const result = original.apply(this, args);
+    const result = apply(original, this, args);
     const cache = _topLevelCache();
     const owner = args[0];
     const kind =
@@ -283,7 +303,7 @@ const instrumentFinders = (): void => {
         : undefined;
     if (cache && kind && owner instanceof Shape) {
       const elements = (
-        Array.isArray(result) ? result : [result]
+        isArray(result) ? result : [result]
       ) as Shape<TopoDS_Shape>[];
       cache.elements(owner, kind, elements, () =>
         bypassOperationCache(() =>
@@ -303,13 +323,14 @@ const instrumentFinders = (): void => {
 
 /**
  * One clause user code called on a finder: its name, its arguments as they
- * ran (see {@link finderClauseLog}) and the finder's filter count once it
- * had run.
+ * ran (see {@link finderClauseLog}), the finder's filter count once it
+ * had run and, for a combinator, whether its callbacks came as a list.
  */
 export type FinderClause = readonly [
   name: string,
   args: readonly unknown[],
-  filters: number
+  filters: number,
+  listed?: boolean
 ];
 
 /**
@@ -331,6 +352,11 @@ type ClauseRecord = {
  * data, a clause threw, it was deleted or it was seen to differ from its log.
  */
 const clauseLogs = new WeakMap<object, ClauseRecord | false>();
+const getLog = (finder: object): ClauseRecord | false | undefined =>
+  apply(weakMapGet, clauseLogs, [finder]) as ClauseRecord | false | undefined;
+const setLog = (finder: object, record: ClauseRecord | false): void => {
+  apply(weakMapSet, clauseLogs, [finder, record]);
+};
 /**
  * Finders inside a value clause: a clause the library calls inside another
  * one on the same finder (`inPlane` calls `parallelTo`) is part of it and is
@@ -338,6 +364,8 @@ const clauseLogs = new WeakMap<object, ClauseRecord | false>();
  * clause's filter count.
  */
 const inClause = new Set<object>();
+const isInClause = (finder: object): boolean =>
+  apply(setHas, inClause, [finder]) as boolean;
 /**
  * For each finder, the refreshers of the arrays its clauses keep (`inList`,
  * a corner's point). While a cache is installed the library keeps a copy,
@@ -346,15 +374,31 @@ const inClause = new Set<object>();
  * the copy.
  */
 const keptCopies = new WeakMap<object, (() => boolean)[]>();
+const getKept = (finder: object): (() => boolean)[] =>
+  (apply(weakMapGet, keptCopies, [finder]) as (() => boolean)[] | undefined) ??
+  [];
+const addKept = (finder: object, refreshers: (() => boolean)[]): void => {
+  apply(weakMapSet, keptCopies, [finder, [...getKept(finder), ...refreshers]]);
+};
 /** Depth of `find` and `shouldKeep` calls: the outermost one refreshes. */
 let selecting = 0;
 /**
- * Logs {@link finderClauseLog} returned. A finder whose log a cache read
- * selects with the arrays as the log holds them: it does not read the
+ * Logs {@link finderClauseLog} returned, with the operation the cache read
+ * each one for (see `_currentOperation`). While that operation runs, the
+ * finder selects with the arrays as the log holds them: it does not read the
  * caller's arrays again, so no user code runs between the read and the
- * selection it describes.
+ * selection it describes. Afterwards it refreshes them again, as with no
+ * cache.
  */
-const served = new WeakSet<ClauseRecord>();
+const served = new WeakMap<ClauseRecord, number>();
+const servedNow = (record: ClauseRecord | false | undefined): boolean => {
+  if (!record) return false;
+  const operation = _currentOperation();
+  return (
+    operation !== undefined &&
+    apply(weakMapGet, served, [record]) === operation
+  );
+};
 
 /** The classes a finder with a log is an instance of, exactly. */
 const finderPrototypes = new Set<unknown>([
@@ -380,56 +424,85 @@ const refused = Symbol("refused");
 
 /** An own data property's value, without running a getter. */
 const dataOf = (object: object, key: PropertyKey): unknown => {
-  const descriptor = Object.getOwnPropertyDescriptor(object, key);
+  const descriptor = getOwnPropertyDescriptor(object, key);
   return descriptor && "value" in descriptor ? descriptor.value : missing;
 };
 
 /** A plain dense array: `Array.prototype`, data elements, no other keys. */
 const isPlainArray = (value: unknown): value is unknown[] => {
-  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype)
+  if (!isArray(value) || getPrototypeOf(value) !== Array.prototype)
     return false;
   const { length } = value;
-  if (Reflect.ownKeys(value).length !== length + 1) return false;
+  if (ownKeys(value).length !== length + 1) return false;
   for (let index = 0; index < length; index += 1)
     if (dataOf(value, index) === missing) return false;
   return true;
 };
 
-const memberOf = (object: object, key: PropertyKey): unknown => {
-  const descriptor = Object.getOwnPropertyDescriptor(object, key);
+/** What a member is: its value, or its getter and setter. */
+const memberOf = (object: object, key: PropertyKey): readonly unknown[] => {
+  const descriptor = getOwnPropertyDescriptor(object, key);
   return descriptor === undefined
-    ? missing
+    ? [missing]
     : "value" in descriptor
-    ? descriptor.value
-    : descriptor.get;
+    ? [descriptor.value]
+    : [descriptor.get, descriptor.set];
 };
+const sameMember = (a: readonly unknown[], b: readonly unknown[]): boolean =>
+  a.length === b.length && a.every((item, index) => item === b[index]);
 
-const arrayIterator = Object.getPrototypeOf([][Symbol.iterator]()) as object;
+const arrayIterator = getPrototypeOf([][Symbol.iterator]()) as object;
+
+/**
+ * The objects whose members a selection uses: the finder classes, the shape
+ * and geometry classes their filters read, and the intrinsics the library and
+ * the seam call while a finder selects. A model that replaces one of their
+ * members can change a selection without changing a clause.
+ */
+const watchedObjects = (): object[] => [
+  ...[Finder, Finder3d, EdgeFinder, FaceFinder, CornerFinder].map(
+    (target) => target.prototype as object
+  ),
+  ...[Shape, Face, Edge, Vector, Plane, WrappingObj].map(
+    (target) => target.prototype as object
+  ),
+  Array.prototype,
+  arrayIterator,
+  Object,
+  Object.prototype,
+  Function.prototype,
+  Reflect,
+  Math,
+  Map.prototype,
+  Set.prototype,
+  WeakMap.prototype,
+  WeakSet.prototype,
+];
 
 /** Takes the members {@link membersIntact} compares against. */
 const takeMembers = (): (() => boolean) => {
-  const objects: object[] = [
-    ...[Finder, Finder3d, EdgeFinder, FaceFinder, CornerFinder].map(
-      (target) => target.prototype as object
-    ),
-    Array.prototype,
-    arrayIterator,
-  ];
-  const taken = objects.map((object) => ({
+  const taken = watchedObjects().map((object) => ({
     object,
-    parent: Object.getPrototypeOf(object) as unknown,
-    members: Reflect.ownKeys(object).map(
-      (key) => [key, memberOf(object, key)] as const
-    ),
+    parent: getPrototypeOf(object) as unknown,
+    members: ownKeys(object).map((key) => [key, memberOf(object, key)] as const),
   }));
   return () =>
     taken.every(
       ({ object, parent, members }) =>
-        Object.getPrototypeOf(object) === parent &&
-        Reflect.ownKeys(object).length === members.length &&
-        members.every(([key, value]) => memberOf(object, key) === value)
+        getPrototypeOf(object) === parent &&
+        ownKeys(object).length === members.length &&
+        members.every(([key, value]) => sameMember(memberOf(object, key), value))
     );
 };
+
+/**
+ * The members as this module found them when it loaded, before any model
+ * ran. A cache is installed with routing only on top of these: a member a
+ * model replaced during an earlier build (and that uninstalling did not
+ * restore, since the seam had not wrapped it) voids every log of the next
+ * build too, instead of becoming what the next install compares against.
+ */
+const pristineMembers = takeMembers();
 
 /**
  * Whether a finder is one a log can describe: one a finder constructor made
@@ -440,10 +513,10 @@ const takeMembers = (): (() => boolean) => {
 const isPlainFinder = (finder: object): boolean => {
   if (
     !constructedFinders.has(finder) ||
-    !finderPrototypes.has(Object.getPrototypeOf(finder))
+    !finderPrototypes.has(getPrototypeOf(finder))
   )
     return false;
-  for (const key of Reflect.ownKeys(finder))
+  for (const key of ownKeys(finder))
     if (!finderKeys.has(key) || dataOf(finder, key) === missing) return false;
   return true;
 };
@@ -486,17 +559,17 @@ const startRecord = (finder: object): ClauseRecord | false => {
  * {@link verifiedRecord} for the full check made when the log is read.
  */
 const recordOf = (finder: object, added = 0): ClauseRecord | false => {
-  let record = clauseLogs.get(finder);
+  let record = getLog(finder);
   if (record === undefined) {
     record = startRecord(finder);
-    clauseLogs.set(finder, record);
+    setLog(finder, record);
   }
   if (record === false) return false;
   if (
     dataOf(finder, "filters") !== record.array ||
     record.array.length !== record.filters.length + added
   ) {
-    clauseLogs.set(finder, false);
+    setLog(finder, false);
     return false;
   }
   return record;
@@ -504,15 +577,15 @@ const recordOf = (finder: object, added = 0): ClauseRecord | false => {
 
 /** Whether the log's filters array holds exactly its filters. */
 const holdsFilters = ({ array, filters }: ClauseRecord): boolean =>
-  Object.getPrototypeOf(array) === Array.prototype &&
+  getPrototypeOf(array) === Array.prototype &&
   array.length === filters.length &&
-  Reflect.ownKeys(array).length === filters.length + 1 &&
+  ownKeys(array).length === filters.length + 1 &&
   filters.every((filter, index) => dataOf(array, index) === filter);
 
 /** Refreshes the arrays a finder's clauses keep; `false` if one changed. */
 const refreshKept = (finder: object): boolean => {
   let same = true;
-  for (const refresh of keptCopies.get(finder) ?? []) same = refresh() && same;
+  for (const refresh of getKept(finder)) same = refresh() && same;
   return same;
 };
 
@@ -530,7 +603,7 @@ const describedRecord = (finder: object): ClauseRecord | false => {
     !holdsFilters(record) ||
     !record.checks.every((check) => check())
   ) {
-    clauseLogs.set(finder, false);
+    setLog(finder, false);
     return false;
   }
   return record;
@@ -545,7 +618,7 @@ const describedRecord = (finder: object): ClauseRecord | false => {
 const verifiedRecord = (finder: object): ClauseRecord | false => {
   if (recordOf(finder) === false) return false;
   if (!refreshKept(finder) || !(membersIntact?.() ?? false)) {
-    clauseLogs.set(finder, false);
+    setLog(finder, false);
     return false;
   }
   return describedRecord(finder);
@@ -553,22 +626,94 @@ const verifiedRecord = (finder: object): ClauseRecord | false => {
 
 /** Whether two prepared values are the same: by value for arrays. */
 const sameValue = (a: unknown, b: unknown): boolean =>
-  Array.isArray(a) && Array.isArray(b)
+  isArray(a) && isArray(b)
     ? a.length === b.length && a.every((item, index) => sameValue(item, b[index]))
     : Object.is(a, b);
 
 type Prepared = { readonly logged: unknown; readonly passed: unknown };
 
+/** Members a `Vector` or `Plane` is read through, as the module found them. */
+const vectorToTuple = Vector.prototype.toTuple;
+const planeOrigin = getOwnPropertyDescriptor(Plane.prototype, "origin")!.get!;
+
+/**
+ * The own keys the library gives a `Vector`, a `Plane` and a shape (by the
+ * prototype of each; every shape class has those of a solid), once known.
+ */
+let fieldsOf: Map<unknown, ReadonlySet<PropertyKey>> | undefined;
+let shapeFields: ReadonlySet<PropertyKey> | undefined;
+const classFields = (): Map<unknown, ReadonlySet<PropertyKey>> => {
+  if (fieldsOf) return fieldsOf;
+  const [vector, plane, box] = bypassOperationCache(() => [
+    new Vector(),
+    new Plane([0, 0, 0]),
+    makeBaseBox(1, 1, 1),
+  ]);
+  fieldsOf = new Map<unknown, ReadonlySet<PropertyKey>>(
+    [vector, plane, box].map((probe) => [
+      getPrototypeOf(probe),
+      new Set(ownKeys(probe)),
+    ])
+  );
+  shapeFields = new Set(ownKeys(box));
+  bypassOperationCache(() =>
+    [vector, plane, box].forEach((probe) => probe.delete())
+  );
+  return fieldsOf;
+};
+
+/**
+ * Whether `value` is an object the library made, exactly an instance of the
+ * class whose prototype is `prototype`, whose own keys are data properties
+ * among the fields the library gives one. None of this runs user code.
+ */
+const isLibraryInstance = (value: object, prototype: object): boolean => {
+  if (!isLibraryObject(value) || getPrototypeOf(value) !== prototype)
+    return false;
+  const fields = classFields().get(prototype) ?? shapeFields!;
+  return ownKeys(value).every(
+    (key) => fields.has(key) && dataOf(value, key) !== missing
+  );
+};
+
+/**
+ * A library `Vector`'s coordinates, read through the original `toTuple`, as
+ * a new frozen array; `refused` for anything else.
+ */
+const coordinatesOf = (
+  value: unknown
+): readonly [number, number, number] | typeof refused => {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    !isLibraryInstance(value, Vector.prototype)
+  )
+    return refused;
+  const tuple = apply(vectorToTuple, value, []) as unknown;
+  if (!isPlainArray(tuple) || tuple.length !== 3) return refused;
+  const coordinates = [0, 1, 2].map((index) => dataOf(tuple, index));
+  if (coordinates.some((coordinate) => typeof coordinate !== "number"))
+    return refused;
+  return Object.freeze(coordinates) as unknown as readonly [
+    number,
+    number,
+    number
+  ];
+};
+
 /**
  * An argument as the log holds it and as the library is given it, read once,
  * so that no user code runs while the library uses it and the log holds what
  * it used: a number, string, boolean, `undefined` or `null` as it is; a shape
- * by reference (shapes are not changed in place); an array copied (a plain
- * one only); at the top level of an argument the library does not keep, a
- * `Vector` as its coordinates (the library reads only those) and a `Plane`
- * as `{ origin, xDir, zDir }`, given to the library as a new plane with the
- * same vectors (`cleanup` deletes it). Anything else is refused: the library
- * is then given the caller's argument and the finder has no log.
+ * the library made by reference (shapes are not changed in place), unless it
+ * has members of its own; an array copied (a plain one only, never the
+ * caller's frozen); at the top level of an argument the library does not
+ * keep, a `Vector` as its coordinates (the library reads only those) and a
+ * `Plane` as `{ origin, xDir, zDir }`, given to the library as a new plane
+ * with the same vectors (`cleanup` deletes it). A `Vector` or `Plane` must be
+ * one the library made, with no member of its own; both are read through the
+ * members the module found. Anything else is refused: the library is then
+ * given the caller's argument and the finder has no log.
  */
 const prepareArgument = (
   value: unknown,
@@ -578,8 +723,11 @@ const prepareArgument = (
   if (typeof value === "function" || typeof value === "symbol") return refused;
   if (value === null || typeof value !== "object")
     return { logged: value, passed: value };
-  if (value instanceof Shape) return { logged: value, passed: value };
-  if (Array.isArray(value)) {
+  if (isLibraryObject(value) && value instanceof Shape)
+    return isLibraryInstance(value, getPrototypeOf(value) as object)
+      ? { logged: value, passed: value }
+      : refused;
+  if (isArray(value)) {
     if (!isPlainArray(value)) return refused;
     const logged: unknown[] = [];
     const passed: unknown[] = [];
@@ -591,30 +739,30 @@ const prepareArgument = (
     }
     return { logged: Object.freeze(logged), passed };
   }
-  if (!topLevel) return refused;
-  const prototype = Object.getPrototypeOf(value) as unknown;
+  if (!topLevel || !isLibraryObject(value)) return refused;
+  const prototype = getPrototypeOf(value) as unknown;
   if (prototype === Vector.prototype) {
-    const coordinates = Object.freeze((value as Vector).toTuple());
-    return { logged: coordinates, passed: coordinates };
+    const coordinates = coordinatesOf(value);
+    return coordinates === refused
+      ? refused
+      : { logged: coordinates, passed: [...coordinates] };
   }
   if (prototype === Plane.prototype) {
-    const read = value as Plane;
-    const [origin, xDir, zDir] = [read.origin, read.xDir, read.zDir].map(
-      (vector) => vector.toTuple()
-    );
-    const plane = new Plane(origin, xDir, zDir);
+    if (!isLibraryInstance(value, Plane.prototype)) return refused;
+    const origin = coordinatesOf(apply(planeOrigin, value, []));
+    const xDir = coordinatesOf(dataOf(value, "xDir"));
+    const zDir = coordinatesOf(dataOf(value, "zDir"));
+    if (origin === refused || xDir === refused || zDir === refused)
+      return refused;
+    const plane = new Plane([...origin], [...xDir], [...zDir]);
     cleanup.push(() => plane.delete());
     // The library reads a plane's origin and directions as they are: keep
     // them exact rather than normalized again.
     plane.xDir.delete();
-    plane.xDir = new Vector(xDir);
+    plane.xDir = new Vector([...xDir]);
     plane.zDir.delete();
-    plane.zDir = new Vector(zDir);
-    const logged = Object.freeze({
-      origin: Object.freeze(origin),
-      xDir: Object.freeze(xDir),
-      zDir: Object.freeze(zDir),
-    });
+    plane.zDir = new Vector([...zDir]);
+    const logged = Object.freeze({ origin, xDir, zDir });
     return { logged, passed: plane };
   }
   return refused;
@@ -665,19 +813,19 @@ const instrumentFinderClauses = (): void => {
     const prototype = target.prototype as unknown as Record<string, unknown>;
     const keptOf = keptArguments.get(prototype);
     for (const key of Object.getOwnPropertyNames(prototype)) {
-      const descriptor = Object.getOwnPropertyDescriptor(prototype, key)!;
+      const descriptor = getOwnPropertyDescriptor(prototype, key)!;
       if (typeof descriptor.value !== "function") continue;
       const original = descriptor.value as (...args: unknown[]) => unknown;
       let value: (this: object, ...args: unknown[]) => unknown;
       if (predicates.has(key)) {
         value = function (this: object, ...args: unknown[]): unknown {
-          clauseLogs.set(this, false);
-          return original.apply(this, args);
+          setLog(this, false);
+          return apply(original, this, args);
         };
       } else if (values.has(key)) {
         const kept = keptOf?.[key] ?? [];
         value = function (this: object, ...args: unknown[]): unknown {
-          if (inClause.has(this)) return original.apply(this, args);
+          if (isInClause(this)) return apply(original, this, args);
           // The arguments are read before the log is: a clause user code
           // calls while they are read comes before this one, as its filters do.
           const cleanup: (() => void)[] = [];
@@ -697,20 +845,20 @@ const instrumentFinderClauses = (): void => {
               : undefined;
           const passed = ready ? ready.map(({ passed }) => passed) : args;
           const before = ready ? recordOf(this) : false;
-          inClause.add(this);
+          apply(setAdd, inClause, [this]);
           let result: unknown;
           try {
-            result = original.apply(this, passed);
+            result = apply(original, this, passed);
           } catch (error) {
-            clauseLogs.set(this, false);
+            setLog(this, false);
             throw error;
           } finally {
-            inClause.delete(this);
+            apply(setDelete, inClause, [this]);
             bypassOperationCache(() => cleanup.forEach((clean) => clean()));
           }
           if (ready) {
             const refreshers = kept.flatMap((index) =>
-              Array.isArray(args[index]) && Array.isArray(passed[index])
+              isArray(args[index]) && isArray(passed[index])
                 ? [
                     keptRefresher(
                       args[index] as unknown[],
@@ -721,10 +869,7 @@ const instrumentFinderClauses = (): void => {
                 : []
             );
             if (refreshers.length > 0)
-              keptCopies.set(this, [
-                ...(keptCopies.get(this) ?? []),
-                ...refreshers,
-              ]);
+              addKept(this, refreshers);
           }
           const array = dataOf(this, "filters");
           if (
@@ -734,13 +879,13 @@ const instrumentFinderClauses = (): void => {
             before.array.length !==
               before.filters.length + filtersAdded(key, passed)
           ) {
-            clauseLogs.set(this, false);
+            setLog(this, false);
             return result;
           }
           const filters = [...before.filters];
           for (let index = filters.length; index < before.array.length; index += 1)
             filters.push(dataOf(before.array, index));
-          clauseLogs.set(this, {
+          setLog(this, {
             clauses: [
               ...before.clauses,
               [key, ready.map(({ logged }) => logged), filters.length],
@@ -756,9 +901,9 @@ const instrumentFinderClauses = (): void => {
         // logged on it as they run, and `and` adds nothing of its own.
         value = function (this: object, ...args: unknown[]): unknown {
           try {
-            return original.apply(this, args);
+            return apply(original, this, args);
           } catch (error) {
-            clauseLogs.set(this, false);
+            setLog(this, false);
             throw error;
           }
         };
@@ -767,7 +912,7 @@ const instrumentFinderClauses = (): void => {
         // the combinator is logged with those logs as they are when each
         // callback returns, and checked unchanged whenever it is read.
         value = function (this: object, ...args: unknown[]): unknown {
-          if (inClause.has(this)) return original.apply(this, args);
+          if (isInClause(this)) return apply(original, this, args);
           const built: { finder: object; record: ClauseRecord | false }[] = [];
           const capture =
             (callback: unknown) =>
@@ -780,7 +925,7 @@ const instrumentFinderClauses = (): void => {
               return returned;
             };
           const [callbacks, ...rest] = args;
-          const wrapped = Array.isArray(callbacks)
+          const wrapped = isArray(callbacks)
             ? callbacks.map((callback) =>
                 typeof callback === "function" ? capture(callback) : callback
               )
@@ -790,17 +935,17 @@ const instrumentFinderClauses = (): void => {
           const before = recordOf(this);
           let result: unknown;
           try {
-            result = original.apply(this, [wrapped, ...rest]);
+            result = apply(original, this, [wrapped, ...rest]);
           } catch (error) {
-            clauseLogs.set(this, false);
+            setLog(this, false);
             throw error;
           }
           // The new filter selects through the built finders.
-          keptCopies.set(this, [
-            ...(keptCopies.get(this) ?? []),
-            ...built.map(({ finder }) => () => refreshKept(finder)),
-          ]);
-          const expected = Array.isArray(callbacks) ? callbacks.length : 1;
+          addKept(
+            this,
+            built.map(({ finder }) => () => refreshKept(finder))
+          );
+          const expected = isArray(callbacks) ? callbacks.length : 1;
           const after = before === false ? false : recordOf(this, 1);
           const filter =
             after === false ? missing : dataOf(after.array, after.filters.length);
@@ -810,13 +955,16 @@ const instrumentFinderClauses = (): void => {
             built.length !== expected ||
             built.some(({ record }) => record === false)
           ) {
-            clauseLogs.set(this, false);
+            setLog(this, false);
             return result;
           }
           const logs = built.map(({ record }) => (record as ClauseRecord).clauses);
           const filters = [...after.filters, filter];
-          clauseLogs.set(this, {
-            clauses: [...after.clauses, [key, logs, filters.length]],
+          setLog(this, {
+            clauses: [
+              ...after.clauses,
+              [key, logs, filters.length, isArray(callbacks)],
+            ],
             array: after.array,
             filters,
             checks: [
@@ -834,13 +982,13 @@ const instrumentFinderClauses = (): void => {
         // The outermost selection refreshes the kept arrays first, unless a
         // cache read the log and keyed what the arrays held then.
         value = function (this: object, ...args: unknown[]): unknown {
-          if (selecting > 0) return original.apply(this, args);
+          if (selecting > 0) return apply(original, this, args);
           selecting += 1;
           try {
-            const record = clauseLogs.get(this);
-            if (!(record && served.has(record)) && !refreshKept(this))
-              clauseLogs.set(this, false);
-            return original.apply(this, args);
+            const record = getLog(this);
+            if (!servedNow(record) && !refreshKept(this))
+              setLog(this, false);
+            return apply(original, this, args);
           } finally {
             selecting -= 1;
           }
@@ -848,24 +996,24 @@ const instrumentFinderClauses = (): void => {
       } else if (key === "clone") {
         value = function (this: object, ...args: unknown[]): unknown {
           const record = verifiedRecord(this);
-          const copy = original.apply(this, args);
+          const copy = apply(original, this, args);
           if (copy !== null && typeof copy === "object") {
             const array = dataOf(copy, "filters");
             // The copy's filters array is the library's, made from the log's.
-            clauseLogs.set(
+            setLog(
               copy,
-              record === false || !Array.isArray(array)
+              record === false || !isArray(array)
                 ? false
                 : { ...record, array }
             );
-            keptCopies.set(copy, [() => refreshKept(this)]);
+            addKept(copy, [() => refreshKept(this)]);
           }
           return copy;
         };
       } else if (key === "delete") {
         value = function (this: object, ...args: unknown[]): unknown {
-          clauseLogs.set(this, false);
-          return original.apply(this, args);
+          setLog(this, false);
+          return apply(original, this, args);
         };
       } else continue;
       Object.defineProperty(prototype, key, { ...descriptor, value });
@@ -887,19 +1035,22 @@ const instrumentFinderClauses = (): void => {
  * copied, shapes by reference. While a cache is installed the library runs
  * each clause with those values, read once, and keeps a copy of an array it
  * keeps (`inList`), refreshed from the caller's array when the log is read
- * and before it selects, except after a cache read the log: it then selects
- * with what the log holds.
+ * and before it selects, except while the operation the cache read the log
+ * for runs: it then selects with what the log holds.
  * `and` is not logged: the clauses its callbacks call on the finder are.
  * `not` and `either` carry, in place of their callbacks, the clause logs of
- * the finders the callbacks built, one for each. Each clause also carries
- * the finder's filter count after it ran; the last one equals the finder's
- * filter count whenever a log is returned.
+ * the finders the callbacks built, one for each, and whether the callbacks
+ * came as a list. Each clause also carries the finder's filter count after
+ * it ran; the last one equals the finder's filter count whenever a log is
+ * returned.
  *
  * `undefined` when the clauses cannot describe the finder: no cache is
  * installed; it is not exactly an `EdgeFinder`, `FaceFinder` or
  * `CornerFinder` that a finder constructor made (a subclass, a `Proxy`, or
- * an instance with an own member such as `shouldKeep`), or a finder class or an array member a selection uses was
- * changed; it took a predicate (`when`) or an argument that is not plain
+ * an instance with an own member such as `shouldKeep`); a member a
+ * selection uses (of a finder, shape or geometry class, or an intrinsic such
+ * as `Array.prototype` or `Function.prototype`) is not as the module found
+ * it when it loaded; it took a predicate (`when`) or an argument that is not plain
  * data; a clause threw; it was deleted; it was changed while no cache was
  * installed (clauses are recorded only while one is); or its filters, an
  * array a clause kept, or a finder a combinator built changed in a way its
@@ -914,10 +1065,11 @@ const instrumentFinderClauses = (): void => {
 export const finderClauseLog = (
   finder: unknown
 ): readonly FinderClause[] | undefined => {
-  if (!(finder instanceof Finder)) return undefined;
+  if (!isLibraryObject(finder) || !(finder instanceof Finder)) return undefined;
   const record = verifiedRecord(finder);
   if (record === false) return undefined;
-  served.add(record);
+  const operation = _currentOperation();
+  if (operation !== undefined) apply(weakMapSet, served, [record, operation]);
   return record.clauses;
 };
 
@@ -948,13 +1100,16 @@ export function setOperationCache(
     restores.reverse().forEach((restore) => restore());
     restores = [];
     if (wanted) {
+      // With routing removed, every member is as the module found it, unless
+      // a model replaced one.
+      const pristine = pristineMembers();
       const tracing = wanted === "tracing";
       instrumentFinderClauses();
       classEffects().forEach((definition) =>
         instrumentClass(definition, tracing)
       );
       instrumentFinders();
-      membersIntact = takeMembers();
+      membersIntact = pristine ? takeMembers() : () => false;
     }
     installed = wanted;
   }
@@ -978,9 +1133,9 @@ export const routeFunction = <F extends (...args: any[]) => any>(
     // No cache: call the implementation with the same arguments object,
     // without copying them or building a request.
     // eslint-disable-next-line prefer-rest-params
-    if (!getOperationCache()) return original.apply(this, arguments as any);
+    if (!getOperationCache()) return apply(original, this, arguments as any);
     // eslint-disable-next-line prefer-rest-params
-    const args = Array.prototype.slice.call(arguments) as Parameters<F>;
+    const args = apply(arraySlice, arguments, []) as Parameters<F>;
     const resolved = _resolveArgs(op, args) as Parameters<F>;
     return _runOperation({
       op,
@@ -1015,12 +1170,12 @@ export const traceFunction = <F extends (...args: any[]) => any>(
 ): F => {
   const traced = function (this: unknown): ReturnType<F> {
     // eslint-disable-next-line prefer-rest-params
-    if (!_tracingUserCall()) return original.apply(this, arguments as any);
+    if (!_tracingUserCall()) return apply(original, this, arguments as any);
     // eslint-disable-next-line prefer-rest-params
-    const args = Array.prototype.slice.call(arguments);
-    if (_isModelled(op)) return _libraryCall(() => original.apply(this, args));
+    const args = apply(arraySlice, arguments, []);
+    if (_isModelled(op)) return _libraryCall(() => apply(original, this, args));
     const resolved = _resolveArgs(op, args) as unknown[];
-    const value = _libraryCall(() => original.apply(this, resolved));
+    const value = _libraryCall(() => apply(original, this, resolved));
     return closeRead(op, undefined, value, reads) as ReturnType<F>;
   };
   Object.defineProperty(traced, "name", { value: original.name || op });

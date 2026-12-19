@@ -1,6 +1,7 @@
 import { WrappingObj, ocScope } from "./register.js";
 import { DEG2RAD, RAD2DEG } from "./constants.js";
 import { getOC } from "./oclib.js";
+import { _libraryMade } from "./libraryObjects.js";
 
 import type {
   gp_Ax1,
@@ -578,6 +579,7 @@ export class Plane {
     this.yDir = this.zDir.cross(this.xDir).normalize();
 
     this.origin = new Vector(origin);
+    _libraryMade(this);
   }
 
   delete(): void {

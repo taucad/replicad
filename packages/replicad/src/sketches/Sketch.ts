@@ -16,6 +16,7 @@ import {
 import { Face, Shape3D, Wire } from "../shapes.js";
 import { ExtrudeUntilOptions, SketchInterface } from "./lib.js";
 import { _runStep, _stepWanted, _userCallback } from "../operationCacheHook";
+import { _libraryMade } from "../libraryObjects";
 
 /**
  * A line drawing to be acted upon. It defines directions to be acted upon by
@@ -289,7 +290,8 @@ export default class Sketch implements SketchInterface {
     return _runStep({
       op: "Sketch.sweepSketch",
       receiver: this,
-      values: () => [sketch, sweepConfig, this.baseFace ?? null],
+      values: () =>
+        _libraryMade([sketch, sweepConfig, this.baseFace ?? null]),
       compute: sweep,
       consume: () => this.delete(),
     });

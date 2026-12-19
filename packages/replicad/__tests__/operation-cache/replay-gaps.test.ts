@@ -199,8 +199,9 @@ describe("finder clause logs", () => {
         "either",
         [[["inDirection", ["X"], 1]], [["inDirection", ["Y"], 1]]],
         1,
+        true,
       ],
-      ["not", [[["ofLength", [10], 1]]], 2],
+      ["not", [[["ofLength", [10], 1]]], 2, false],
       ["inDirection", ["Z"], 3],
     ]);
     finder.delete();
@@ -217,7 +218,7 @@ describe("finder clause logs", () => {
     ]);
     direction = "Z";
     expect(finderClauseLog(either)).toEqual([
-      ["either", [[["inDirection", ["X"], 1]]], 1],
+      ["either", [[["inDirection", ["X"], 1]]], 1, true],
     ]);
     // A finder a combinator built that changes afterwards voids the log.
     let leaked: EdgeFinder | undefined;
@@ -434,8 +435,9 @@ describe("finder clause logs", () => {
     expect(count(listed)).toBe(1);
     expect(finderClauseLog(listed)).toBeUndefined();
     expect(finderClauseLog(inList)).toHaveLength(1);
-    // Once a cache read the log, selecting reads no caller array: no user
-    // code runs between the read and the selection it describes.
+    // While the operation a cache read the log for runs, selecting reads no
+    // caller array: no user code runs between the read and the selection it
+    // describes.
     let trapped = 0;
     const watched = new Proxy(edges.slice(0, 2), {
       getOwnPropertyDescriptor(target, key) {
@@ -444,11 +446,116 @@ describe("finder clause logs", () => {
       },
     });
     const read = new EdgeFinder().inList(watched);
-    expect(finderClauseLog(read)).toHaveLength(1);
-    trapped = 0;
-    expect(count(read)).toBe(2);
-    expect(trapped).toBe(0);
-    [early, once, inList, listed, read, box, ...edges].forEach((value) => value.delete());
+    let logged: unknown;
+    let trappedWhileSelecting = -1;
+    setOperationCache({
+      operation<T>(request: OperationRequest<T>): T {
+        if (request.op !== "Shape.fillet") return request.compute();
+        logged = finderClauseLog((request.args[0] as { filter: unknown }).filter);
+        trapped = 0;
+        const result = request.compute();
+        trappedWhileSelecting = trapped;
+        return result;
+      },
+      step: (request) => request.compute(),
+      elements: () => undefined,
+    });
+    const filleted = box.fillet({ filter: read, radius: 1, keep: true });
+    expect(logged).toHaveLength(1);
+    expect(trappedWhileSelecting).toBe(0);
+    [early, once, inList, listed, read, filleted, box, ...edges].forEach(
+      (value) => value.delete()
+    );
+  });
+
+  test("a served log holds only for the operation that read it (rev7 S2, T8)", () => {
+    const run = () => {
+      const shape = makeBaseBox(30, 20, 10);
+      const edges = shape.edges;
+      const list = [edges[0]];
+      const filter = new EdgeFinder().inList(list);
+      const kept = shape.fillet({ filter, radius: 1, keep: true });
+      list.push(edges[1]);
+      const found = filter.find(shape);
+      const count = found.length;
+      [...found, kept, filter, shape, ...edges].forEach((value) => value.delete());
+      return count;
+    };
+    setOperationCache(undefined);
+    const off = run();
+    setOperationCache({
+      operation<T>(request: OperationRequest<T>): T {
+        if (request.op === "Shape.fillet")
+          finderClauseLog((request.args[0] as { filter: unknown }).filter);
+        return request.compute();
+      },
+      step: (request) => request.compute(),
+      elements: () => undefined,
+    });
+    expect(off).toBe(2);
+    expect(run()).toBe(off);
+  });
+
+  test("a log holds only library objects, read as the module found them (rev7 S1, S3, N1, P4)", () => {
+    setOperationCache(recordingCache().cache);
+    // A vector with a member of its own is refused, and the array its own
+    // `toTuple` hands out stays the caller's to change (N1).
+    const shared: [number, number, number] = [1, 0, 0];
+    const own = new Vector([1, 0, 0]);
+    own.toTuple = () => shared;
+    const ownFinder = new EdgeFinder().inDirection(own);
+    expect(finderClauseLog(ownFinder)).toBeUndefined();
+    shared[0] = 2;
+    expect(shared[0]).toBe(2);
+    // An own coordinate (rev7 T7).
+    const spoofed = new Vector([0, 0, 7]);
+    Object.defineProperty(spoofed, "x", { value: 5 });
+    const spoofedFinder = new EdgeFinder().inDirection(spoofed);
+    expect(finderClauseLog(spoofedFinder)).toBeUndefined();
+    // A `Proxy` of a shape, and a shape with a member of its own.
+    const box = makeBaseBox(1, 1, 1);
+    const edges = bypassOperationCache(() => box.edges);
+    const proxied = new EdgeFinder().inList([new Proxy(edges[0], {})]);
+    expect(finderClauseLog(proxied)).toBeUndefined();
+    Object.defineProperty(edges[1], "isSame", { value: () => true });
+    const ownMember = new EdgeFinder().inList([edges[1]]);
+    expect(finderClauseLog(ownMember)).toBeUndefined();
+    const honest = new EdgeFinder()
+      .inList([edges[2]])
+      .inDirection(new Vector([0, 0, 1]));
+    expect(finderClauseLog(honest)).toHaveLength(2);
+    // A replaced intrinsic a selection uses voids every log (S1).
+    const acos = Math.acos;
+    Math.acos = (value: number) => acos(value);
+    try {
+      expect(finderClauseLog(honest)).toBeUndefined();
+    } finally {
+      Math.acos = acos;
+    }
+    // A member a model replaced with no cache installed stays replaced at
+    // the next install, and voids that install's logs (S3, T10).
+    setOperationCache(undefined);
+    const prototype = FaceFinder.prototype as unknown as Record<string, unknown>;
+    const original = Object.getOwnPropertyDescriptor(prototype, "applyFilter")!;
+    prototype.applyFilter = function (this: unknown, ...args: unknown[]) {
+      return (original.value as (...a: unknown[]) => unknown).apply(this, args);
+    };
+    try {
+      setOperationCache(recordingCache().cache);
+      const patched = new FaceFinder().parallelTo("XY");
+      expect(finderClauseLog(patched)).toBeUndefined();
+      patched.delete();
+    } finally {
+      setOperationCache(undefined);
+      Object.defineProperty(prototype, "applyFilter", original);
+    }
+    setOperationCache(recordingCache().cache);
+    const restored = new FaceFinder().parallelTo("XY");
+    expect(finderClauseLog(restored)).toHaveLength(1);
+    [ownFinder, spoofedFinder, proxied, ownMember, honest, restored, own, spoofed].forEach(
+      (value) => value.delete()
+    );
+    [box, ...edges].forEach((value) => value.delete());
   });
 
   test("each rev6 case keyed by its log equals reuse off", () => {

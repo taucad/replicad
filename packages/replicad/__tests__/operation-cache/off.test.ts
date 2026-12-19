@@ -245,7 +245,7 @@ describe("I2 free functions off", () => {
     expect(seen[0].args[0]).toBe(argument);
     // The no-cache branch comes before any copy or request in the wrapper.
     const source = Function.prototype.toString.call(routed);
-    const off = source.indexOf("apply(this, arguments");
+    const off = source.indexOf("this, arguments");
     expect(off).toBeGreaterThan(0);
     for (const later of ["slice", "...", "_runOperation", "args"])
       if (source.includes(later))
