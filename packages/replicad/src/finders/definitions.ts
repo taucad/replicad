@@ -28,6 +28,12 @@ class FinderResources {
   }
 }
 
+/**
+ * @ignore Every finder a finder constructor made, so an operation cache can
+ * tell a finder from an object that only looks like one (a `Proxy`).
+ */
+export const constructedFinders = new WeakSet<object>();
+
 export type StandardPlane = "XY" | "XZ" | "YZ";
 export const PLANE_TO_DIR: Record<StandardPlane, AxisName> = {
   YZ: "X",
@@ -62,6 +68,7 @@ export abstract class Finder<Type, FilterType> {
 
   constructor() {
     this.filters = [];
+    constructedFinders.add(this);
   }
 
   /**

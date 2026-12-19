@@ -46,7 +46,11 @@ import {
   type FunctionEffects,
 } from "./operationEffects";
 import { Face, Shape, isShape3D, isWire } from "./shapes";
-import { Finder, PLANE_TO_DIR } from "./finders/definitions";
+import {
+  Finder,
+  PLANE_TO_DIR,
+  constructedFinders,
+} from "./finders/definitions";
 import { Plane, Vector } from "./geom";
 import { Finder3d } from "./finders/generic3dfinder";
 import { EdgeFinder } from "./finders/edgeFinder";
@@ -344,6 +348,13 @@ const inClause = new Set<object>();
 const keptCopies = new WeakMap<object, (() => boolean)[]>();
 /** Depth of `find` and `shouldKeep` calls: the outermost one refreshes. */
 let selecting = 0;
+/**
+ * Logs {@link finderClauseLog} returned. A finder whose log a cache read
+ * selects with the arrays as the log holds them: it does not read the
+ * caller's arrays again, so no user code runs between the read and the
+ * selection it describes.
+ */
+const served = new WeakSet<ClauseRecord>();
 
 /** The classes a finder with a log is an instance of, exactly. */
 const finderPrototypes = new Set<unknown>([
@@ -421,15 +432,20 @@ const takeMembers = (): (() => boolean) => {
 };
 
 /**
- * Whether a finder is one a log can describe: an `EdgeFinder`, `FaceFinder`
- * or `CornerFinder` exactly (not a subclass), with no own member of its own
- * (`shouldKeep`), while the finder classes are as installed.
+ * Whether a finder is one a log can describe: one a finder constructor made
+ * (not a `Proxy`), an `EdgeFinder`, `FaceFinder` or `CornerFinder` exactly
+ * (not a subclass), with no member of its own (`shouldKeep`). None of this
+ * runs user code.
  */
 const isPlainFinder = (finder: object): boolean => {
-  if (!finderPrototypes.has(Object.getPrototypeOf(finder))) return false;
+  if (
+    !constructedFinders.has(finder) ||
+    !finderPrototypes.has(Object.getPrototypeOf(finder))
+  )
+    return false;
   for (const key of Reflect.ownKeys(finder))
     if (!finderKeys.has(key) || dataOf(finder, key) === missing) return false;
-  return membersIntact?.() ?? false;
+  return true;
 };
 
 /** Whether `array` can be cloned, which a `Proxy` cannot. */
@@ -454,6 +470,7 @@ const startRecord = (finder: object): ClauseRecord | false => {
     resources === missing ||
     resources == null ||
     !isPlainFinder(finder) ||
+    !(membersIntact?.() ?? false) ||
     !isPlainArray(array) ||
     array.length !== 0 ||
     !isClonable(array)
@@ -500,16 +517,15 @@ const refreshKept = (finder: object): boolean => {
 };
 
 /**
- * The log of a finder, fully checked: a plain finder (see
- * {@link isPlainFinder}) with the log's filters array holding the log's
- * filters, the arrays its clauses keep unchanged, and the finders its
- * combinators built unchanged.
+ * The log of a finder if it still describes it, as far as reading the
+ * finder tells: a plain finder (see {@link isPlainFinder}) with the log's
+ * filters array holding the log's filters, and the finders its combinators
+ * built unchanged. Runs no user code.
  */
-const verifiedRecord = (finder: object): ClauseRecord | false => {
+const describedRecord = (finder: object): ClauseRecord | false => {
   const record = recordOf(finder);
   if (record === false) return false;
   if (
-    !refreshKept(finder) ||
     !isPlainFinder(finder) ||
     !holdsFilters(record) ||
     !record.checks.every((check) => check())
@@ -518,6 +534,21 @@ const verifiedRecord = (finder: object): ClauseRecord | false => {
     return false;
   }
   return record;
+};
+
+/**
+ * The log of a finder, fully checked: the arrays its clauses keep (and those
+ * of the finders its combinators built) unchanged, which reads the caller's
+ * arrays, then, once no more user code runs, the finder classes and array
+ * members as installed and {@link describedRecord}.
+ */
+const verifiedRecord = (finder: object): ClauseRecord | false => {
+  if (recordOf(finder) === false) return false;
+  if (!refreshKept(finder) || !(membersIntact?.() ?? false)) {
+    clauseLogs.set(finder, false);
+    return false;
+  }
+  return describedRecord(finder);
 };
 
 /** Whether two prepared values are the same: by value for arrays. */
@@ -793,19 +824,22 @@ const instrumentFinderClauses = (): void => {
               ...built.map(
                 ({ finder, record }) =>
                   () =>
-                    verifiedRecord(finder) === record
+                    describedRecord(finder) === record
               ),
             ],
           });
           return result;
         };
       } else if (key === "find" || key === "shouldKeep") {
-        // The outermost selection refreshes the kept arrays first.
+        // The outermost selection refreshes the kept arrays first, unless a
+        // cache read the log and keyed what the arrays held then.
         value = function (this: object, ...args: unknown[]): unknown {
           if (selecting > 0) return original.apply(this, args);
           selecting += 1;
           try {
-            if (!refreshKept(this)) clauseLogs.set(this, false);
+            const record = clauseLogs.get(this);
+            if (!(record && served.has(record)) && !refreshKept(this))
+              clauseLogs.set(this, false);
             return original.apply(this, args);
           } finally {
             selecting -= 1;
@@ -852,7 +886,9 @@ const instrumentFinderClauses = (): void => {
  * `Vector` as its coordinates, a `Plane` as `{ origin, xDir, zDir }`, arrays
  * copied, shapes by reference. While a cache is installed the library runs
  * each clause with those values, read once, and keeps a copy of an array it
- * keeps (`inList`), refreshed from the caller's array before it selects.
+ * keeps (`inList`), refreshed from the caller's array when the log is read
+ * and before it selects, except after a cache read the log: it then selects
+ * with what the log holds.
  * `and` is not logged: the clauses its callbacks call on the finder are.
  * `not` and `either` carry, in place of their callbacks, the clause logs of
  * the finders the callbacks built, one for each. Each clause also carries
@@ -861,8 +897,8 @@ const instrumentFinderClauses = (): void => {
  *
  * `undefined` when the clauses cannot describe the finder: no cache is
  * installed; it is not exactly an `EdgeFinder`, `FaceFinder` or
- * `CornerFinder` (a subclass, or an instance with an own member such as
- * `shouldKeep`), or a finder class or an array member a selection uses was
+ * `CornerFinder` that a finder constructor made (a subclass, a `Proxy`, or
+ * an instance with an own member such as `shouldKeep`), or a finder class or an array member a selection uses was
  * changed; it took a predicate (`when`) or an argument that is not plain
  * data; a clause threw; it was deleted; it was changed while no cache was
  * installed (clauses are recorded only while one is); or its filters, an
@@ -880,7 +916,9 @@ export const finderClauseLog = (
 ): readonly FinderClause[] | undefined => {
   if (!(finder instanceof Finder)) return undefined;
   const record = verifiedRecord(finder);
-  return record === false ? undefined : record.clauses;
+  if (record === false) return undefined;
+  served.add(record);
+  return record.clauses;
 };
 
 /**

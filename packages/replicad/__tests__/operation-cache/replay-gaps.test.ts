@@ -355,6 +355,9 @@ describe("finder clause logs", () => {
       ...(swapped as unknown as { filters: unknown[] }).filters,
     ];
     expect(finderClauseLog(swapped)).toBeUndefined();
+    expect(
+      finderClauseLog(new Proxy(new EdgeFinder().inDirection("X"), {}))
+    ).toBeUndefined();
     const proxied = new EdgeFinder();
     (proxied as unknown as { filters: unknown[] }).filters = new Proxy([], {});
     expect(finderClauseLog(proxied.inDirection("X"))).toBeUndefined();
@@ -431,7 +434,21 @@ describe("finder clause logs", () => {
     expect(count(listed)).toBe(1);
     expect(finderClauseLog(listed)).toBeUndefined();
     expect(finderClauseLog(inList)).toHaveLength(1);
-    [early, once, inList, listed, box, ...edges].forEach((value) => value.delete());
+    // Once a cache read the log, selecting reads no caller array: no user
+    // code runs between the read and the selection it describes.
+    let trapped = 0;
+    const watched = new Proxy(edges.slice(0, 2), {
+      getOwnPropertyDescriptor(target, key) {
+        trapped += 1;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    const read = new EdgeFinder().inList(watched);
+    expect(finderClauseLog(read)).toHaveLength(1);
+    trapped = 0;
+    expect(count(read)).toBe(2);
+    expect(trapped).toBe(0);
+    [early, once, inList, listed, read, box, ...edges].forEach((value) => value.delete());
   });
 
   test("each rev6 case keyed by its log equals reuse off", () => {
