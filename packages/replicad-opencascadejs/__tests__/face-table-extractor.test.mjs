@@ -109,6 +109,10 @@ const readPart = (oc, result) => {
       trimApproximation: view.getFloat64(256 + 6 * 8, true),
       surfaceFit: view.getFloat64(256 + 7 * 8, true),
     },
+    conformance: {
+      degenerateTrimsDropped: view.getFloat64(256 + 13 * 8, true),
+      loopGapsClosed: view.getFloat64(256 + 14 * 8, true),
+    },
     faces: new Uint32Array(section(0)),
     surfaces: new Uint32Array(section(1)),
     loops: new Uint32Array(section(2)),
@@ -189,6 +193,38 @@ const curveEnds = (part, curve) => {
   }
 };
 
+/** A curve's parameter box as rule V5 reads it: end points, and the control box of an arc or a Bezier. */
+const curveBox = (part, curve) => {
+  const header = part.curves[curve * CURVE_WORDS];
+  const points = [...curveEnds(part, curve)];
+  if ((header & 0xff) === 1) {
+    const f = (k) => asFloat(part.curves, curve * CURVE_WORDS + k);
+    const [cu, cv, r, a0, sweep] = [f(1), f(2), f(3), f(4), f(5)];
+    const [low, high] = [Math.min(a0, a0 + sweep), Math.max(a0, a0 + sweep)];
+    for (
+      let step = Math.ceil(low / (Math.PI / 2));
+      step * (Math.PI / 2) <= high;
+      step++
+    )
+      points.push([
+        cu + r * Math.cos(step * (Math.PI / 2)),
+        cv + r * Math.sin(step * (Math.PI / 2)),
+      ]);
+  } else if ((header & 0xff) === 2) {
+    const first = part.curves[curve * CURVE_WORDS + 1];
+    for (let k = 0; k <= ((header >> 8) & 0xf); k++) {
+      const p = (first + k) * 3;
+      points.push([
+        part.trimPoles[p] / part.trimPoles[p + 2],
+        part.trimPoles[p + 1] / part.trimPoles[p + 2],
+      ]);
+    }
+  }
+  const us = points.map(([u]) => u);
+  const vs = points.map(([, v]) => v);
+  return [Math.min(...us), Math.max(...us), Math.min(...vs), Math.max(...vs)];
+};
+
 /**
  * Every face has a version 1 record, and every section is tiled in ordinal
  * order (face-table-v1.md § 5.11): the checks of A13 on one part.
@@ -238,6 +274,9 @@ const expectRecordsPerFace = (part) => {
           expect(part.curves[curve * CURVE_WORDS + 1]).toBe(poleRun);
           poleRun += ((header >> 8) & 0xf) + 1;
         }
+        // No curve is degenerate (V5): its box exceeds the tolerance in u or v.
+        const [cu0, cu1, cv0, cv1] = curveBox(part, curve);
+        expect(cu1 - cu0 > tolU || cv1 - cv0 > tolV).toBe(true);
         // Consecutive curves join within V5's tolerances (the loop closes).
         const end = curveEnds(part, curve)[1];
         const next = curveEnds(
@@ -539,6 +578,100 @@ for (const runtime of runtimes) {
       }
     }
   );
+
+  // Rule V5 against the kernel's own trims: a run of edges far below the
+  // join tolerance (1e-4 of the face's parameter box) on a 1000 mm plate.
+  variantTest(
+    "trims below the join tolerance are replaced by chords that meet V5",
+    async (oc) => {
+      // Ten 0.03 mm steps at a corner of a 1000 mm square: each edge is
+      // within the 0.1 mm tolerance, the run spans 0.3 mm.
+      const points = [
+        [0, 0],
+        [1000, 0],
+        [1000, 1000],
+        ...Array.from({ length: 11 }, (_, k) => [
+          0.3 - 0.03 * k,
+          1000 - 0.03 * k,
+        ]),
+        [0, 900],
+      ];
+      const wire = new oc.BRepBuilderAPI_MakeWire();
+      points.forEach((a, k) => {
+        const b = points[(k + 1) % points.length];
+        const [p, q] = [
+          new oc.gp_Pnt(a[0], a[1], 0),
+          new oc.gp_Pnt(b[0], b[1], 0),
+        ];
+        const edge = new oc.BRepBuilderAPI_MakeEdge(p, q);
+        wire.Add(edge.Edge());
+        edge.delete();
+        p.delete();
+        q.delete();
+      });
+      const maker = new oc.BRepBuilderAPI_MakeFace(wire.Wire(), true);
+      const shape = maker.Face();
+      try {
+        const part = extract(oc, shape);
+        expect(part.counts.faces).toBe(1);
+        expect(part.conformance.degenerateTrimsDropped).toBe(10);
+        // Two chords of 0.12 mm stand in for eight steps; the last two
+        // steps' 0.06 mm (over half the tolerance) is closed by moving the
+        // next edge's start onto the second chord's end.
+        expect(part.counts.curves).toBe(3 + 2 + 2);
+        expect(part.conformance.loopGapsClosed).toBe(1);
+        expect(part.faces[4] & FLAG.approximatedTrims).toBe(
+          FLAG.approximatedTrims
+        );
+        // The steps are straight, so the chords are on them.
+        expect(part.tolerance.trimApproximation).toBeLessThan(1e-9);
+        expectRecordsPerFace(part);
+      } finally {
+        shape.delete();
+        maker.delete();
+        wire.delete();
+      }
+    }
+  );
+
+  // Faces of Tau's examples whose edges' pcurves meet only within the shared
+  // vertex's tolerance, above V5's join tolerance: a fillet's plane face
+  // (card-holder, 0.095 mm) and a torus (wedge-door-stopper, 2e-4 rad).
+  variantTest(
+    "trims of two edges that meet within their vertex tolerance are joined",
+    async (oc) => {
+      for (const name of [
+        "card-holder-face-gap",
+        "wedge-door-stopper-torus-gap",
+      ]) {
+        const shape = readFixture(oc, name);
+        try {
+          const part = extract(oc, shape);
+          expect(part.counts.faces, name).toBe(1);
+          expect(part.conformance.loopGapsClosed, name).toBeGreaterThan(0);
+          expectRecordsPerFace(part);
+        } finally {
+          shape.delete();
+        }
+      }
+    }
+  );
+
+  // A whole torus unified into one face (ShapeUpgrade_UnifySameDomain after
+  // a fuse, standing-fan's badge ring) has no wire at all: it is untrimmed.
+  variantTest("a face with no wire is untrimmed", async (oc) => {
+    const shape = readFixture(oc, "torus-no-wire");
+    try {
+      const part = extract(oc, shape);
+      expect(part.counts.faces).toBe(1);
+      expect(part.faces[0]).toBe(KIND.torus);
+      expect(part.faces[4] & FLAG.untrimmed).toBe(FLAG.untrimmed);
+      expect(part.faces[3]).toBe(0);
+      expectRecordsPerFace(part);
+    } finally {
+      shape.delete();
+    }
+  });
 
   // A13 on Tau's examples and two revolved profiles, kept as BRep fixtures.
   variantTest(

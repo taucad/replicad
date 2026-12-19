@@ -47,7 +47,10 @@
 //     7 tolerance.surfaceFit (mm): largest error of a fitted record, 0 when none
 //     8 internal or external edges skipped   9 slit edges skipped
 //     10 wires skipped                      11 loops kept in explorer order
-//     12 loops dropped on untrimmed faces   13..15 reserved (0)
+//     12 loops dropped on untrimmed faces
+//     13 trims below V5's join tolerance, dropped (a run of them replaced
+//        by chords)                         14 gaps between trims closed
+//     15 reserved (0)
 //   sections, each starting 8-byte aligned, in this order:
 //     0 faces       u32 words, 16 a face (§ 5.1), words 11 to 15 zero
 //     1 surfaces    u32 words, records of § 6 (kinds 0 to 4 and 7)
@@ -104,7 +107,12 @@
 //     ceiling;
 //   - a kernel face of degree above 13 in either direction (a B-spline face,
 //     or the profile of a revolution or extrusion) is fitted (§ 6);
-//   - an untrimmed face (`BRep_Tool::NaturalRestriction`) has no loops;
+//   - an untrimmed face (`BRep_Tool::NaturalRestriction`, or a face with no
+//     wire) has no loops;
+//   - every loop meets rule V5 in the written (u, v) (`conformLoop`): no
+//     trim within the join tolerance (1e-4 of the face's parameter box a
+//     direction), and consecutive trims joined within it; a gap between two
+//     edges' trims is closed only within the kernel's tolerance there;
 //   - flags `fitted` and `approximatedTrims` per face, and `closed` per part,
 //     come from this writer and the kernel; nothing is derived from edges;
 //   - face frames are written as the kernel gives them (left-handed ones
@@ -137,11 +145,13 @@
 #include <NCollection_Array1.hxx>
 #include <NCollection_IndexedMap.hxx>
 #include <Standard_Failure.hxx>
+#include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopTools_ShapeMapHasher.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
+#include <TopoDS_Vertex.hxx>
 #include <TopoDS_Iterator.hxx>
 #include <TopoDS_Wire.hxx>
 #include <gp_Ax1.hxx>
@@ -311,6 +321,8 @@ struct Stats {
   double skippedWires = 0;
   double unorderedLoops = 0;
   double untrimmedLoopsDropped = 0;
+  double degenerateTrimsDropped = 0;  // trims below V5's join tolerance, dropped or replaced by chords
+  double loopGapsClosed = 0;          // gaps between trims closed by a line or by moving an end
   uint32_t failedFaces = 0;  // faces with a fatal failure cause in faceInfo (header word 52)
   std::vector<std::string> failures;
 };
@@ -1197,6 +1209,202 @@ inline void extendCurveBox(std::array<double, 4>& box, const TrimCurve& curve) {
   }
 }
 
+// ------------------------------------------------------ loop conformance
+
+inline Point2 curveStart(const TrimCurve& curve) { return trimPoint(curve, 0); }
+inline Point2 curveEnd(const TrimCurve& curve) { return trimPoint(curve, 1); }
+
+// Moves a line's or a Bezier's first (`atEnd` false) or last point to `p`.
+// Returns false for an arc, whose end points are not free.
+inline bool moveEnd(TrimCurve& curve, const Point2& p, bool atEnd) {
+  if (curve.type == kCurveLine) {
+    curve.values[atEnd ? 2 : 0] = p[0];
+    curve.values[atEnd ? 3 : 1] = p[1];
+    return true;
+  }
+  if (curve.type == kCurveBezier) {
+    const size_t at = atEnd ? static_cast<size_t>(curve.degree) * 3 : 0;
+    const double w = curve.values[at + 2];
+    curve.values[at] = p[0] * w;
+    curve.values[at + 1] = p[1] * w;
+    return true;
+  }
+  return false;
+}
+
+// One trim loop made to meet face-table-v1.md § 14 rule V5 in the face's
+// written (u, v): no curve whose parameter box is within the join tolerance
+// (tol_u, tol_v) of the face's parameter box, and consecutive curves that
+// join within it. The kernel guarantees neither: a knot span, an approximated
+// piece or a short edge can be far below the contract's resolution, and the
+// pcurves of two edges meet only within their shared vertex's tolerance.
+//   - Degenerate curves are dropped. A run of them is replaced by chords,
+//     each emitted once it spans more than the tolerance, so a chord is never
+//     degenerate itself; the chords' largest distance from the dropped
+//     curves on the surface is added to `trimApproximationMm`.
+//   - A gap above the tolerance is closed with a line when every point of
+//     that line is within the 3D tolerance the kernel allows there (twice the
+//     largest of the shared vertex's and the two edges' tolerances) of the
+//     previous end on the surface; sampling the line keeps a jump across a
+//     seam, whose ends coincide in 3D, open. Otherwise it is left open, so
+//     the table is refused, and reported as a diagnostics line.
+//   - A gap at most the tolerance but more than half of it is closed by
+//     moving the next curve's start (or the previous curve's end, when the
+//     next is an arc) onto the previous end, so f32 rounding of the words
+//     cannot open the loop.
+// Curves and gaps already within the rule are left as they are, so a loop
+// that met V5 is written unchanged. Returns false when nothing of the loop is
+// above the tolerance (the whole loop is below the contract's resolution).
+inline bool conformLoop(std::vector<TrimCurve>& curves, const std::vector<int>& edgeOf,
+                        const std::vector<TopoDS_Edge>& loopEdges, const BRepAdaptor_Surface& surface,
+                        const UVMap& map, const double tol[2], bool& approximated, Stats& stats,
+                        const std::string& where) {
+  // Margins: degenerate up to 1.001 tol and chords above it, so f32 rounding
+  // of the written words cannot turn a kept curve or a chord degenerate.
+  const double degenerateU = tol[0] * 1.001, degenerateV = tol[1] * 1.001;
+  const size_t n = curves.size();
+  std::vector<bool> degenerate(n);
+  size_t firstKept = n;
+  for (size_t i = 0; i < n; i++) {
+    std::array<double, 4> box{INFINITY, -INFINITY, INFINITY, -INFINITY};
+    extendCurveBox(box, curves[i]);
+    degenerate[i] = box[1] - box[0] <= degenerateU && box[3] - box[2] <= degenerateV;
+    if (!degenerate[i] && firstKept == n) firstKept = i;
+  }
+  bool needed = firstKept == n;
+  for (size_t i = 0; i < n && !needed; i++) {
+    const Point2 end = curveEnd(curves[i]), next = curveStart(curves[(i + 1) % n]);
+    needed = degenerate[i] || std::fabs(end[0] - next[0]) > tol[0] * 0.5 || std::fabs(end[1] - next[1]) > tol[1] * 0.5;
+  }
+  if (!needed) return true;
+
+  auto onSurface = [&](const Point2& p) {
+    return toVec(surface.Value(map.u.inverse(p[0]), map.v.inverse(p[1])));
+  };
+  // 3D distance of p from the chord a-b, through the closest parameter point.
+  auto offChord = [&](const Point2& p, const Point2& a, const Point2& b) {
+    const double du = b[0] - a[0], dv = b[1] - a[1];
+    const double length = du * du + dv * dv;
+    double t = length > 0 ? ((p[0] - a[0]) * du + (p[1] - a[1]) * dv) / length : 0;
+    t = std::min(1.0, std::max(0.0, t));
+    return vlen(vsub(onSurface(p), onSurface({a[0] + du * t, a[1] + dv * t})));
+  };
+  auto exceeds = [&](const Point2& a, const Point2& b, double scale) {
+    return std::fabs(b[0] - a[0]) > tol[0] * scale || std::fabs(b[1] - a[1]) > tol[1] * scale;
+  };
+
+  // Start at a kept curve, or anywhere when every curve is degenerate.
+  const size_t start = firstKept == n ? 0 : firstKept;
+  std::vector<TrimCurve> out;
+  std::vector<int> outEdge;
+  Point2 anchor = curveStart(curves[start]);
+  std::vector<const TrimCurve*> run;  // dropped curves since the anchor
+  double chordError = 0;
+  bool dropped = false;
+  // The dropped curves since the anchor are now stood in for by the segment
+  // from the anchor to `to`: their distance from it is the approximation.
+  auto settleRun = [&](const Point2& to) {
+    // kTrimSamples interior points and the end of each dropped curve (PA-1
+    // S3: at least 8 samples an approximated piece).
+    for (const TrimCurve* curve : run)
+      for (int i = 1; i <= kTrimSamples + 1; i++) {
+        const double tau = static_cast<double>(i) / (kTrimSamples + 1);
+        chordError = std::max(chordError, offChord(trimPoint(*curve, tau), anchor, to));
+      }
+    run.clear();
+  };
+  auto emitChord = [&](const Point2& to, int edge) {
+    settleRun(to);
+    out.push_back({kCurveLine, {anchor[0], anchor[1], to[0], to[1]}});
+    outEdge.push_back(edge);
+    anchor = to;
+  };
+  // Closes the gap from the anchor to `next`, the start of a kept curve of
+  // `nextEdge`; `lastEnd` is the end of the curve before it (dropped or not).
+  auto closeGap = [&](TrimCurve* nextCurve, const Point2& lastEnd, int lastEdge, int nextEdge) {
+    const Point2 next = curveStart(*nextCurve);
+    if (!exceeds(anchor, next, 0.5)) {
+      settleRun(next);
+      return;
+    }
+    if (!exceeds(anchor, next, 1.001)) {
+      if (moveEnd(*nextCurve, anchor, false) || (!out.empty() && moveEnd(out.back(), next, true))) {
+        settleRun(next);
+        stats.loopGapsClosed++;
+        return;
+      }
+      // Two arcs: neither end is free. Within the tolerance the join holds;
+      // above it (by at most 0.1 %) a line closes it, as for any other gap.
+      if (!exceeds(anchor, next, 1.0)) {
+        settleRun(next);
+        return;
+      }
+    }
+    // The gap from `lastEnd` (the kernel's end of the previous trim) to
+    // `next` is closed with a line only when the kernel allows it there: the
+    // line's points stay within twice the largest of the shared vertex's and
+    // the two edges' tolerances of the previous end on the surface. Sampling
+    // the line, not only its ends, keeps a jump across a seam or a period,
+    // whose ends coincide in 3D, open. Applied within one edge too, so a
+    // single-edge loop that does not close stays open.
+    {
+      const TopoDS_Edge& a = loopEdges[lastEdge];
+      const TopoDS_Edge& b = loopEdges[nextEdge];
+      TopoDS_Vertex vertex;
+      if (!TopExp::CommonVertex(a, b, vertex)) vertex = TopExp::LastVertex(a, true);
+      double allowed = std::max(BRep_Tool::Tolerance(a), BRep_Tool::Tolerance(b));
+      if (!vertex.IsNull()) allowed = std::max(allowed, BRep_Tool::Tolerance(vertex));
+      allowed = 2 * allowed + 1e-7;
+      const Vec3 from = onSurface(lastEnd);
+      double gap = 0;
+      for (double s : {0.25, 0.5, 0.75, 1.0}) {
+        const Point2 p{lastEnd[0] + (next[0] - lastEnd[0]) * s, lastEnd[1] + (next[1] - lastEnd[1]) * s};
+        gap = std::max(gap, vlen(vsub(onSurface(p), from)));
+      }
+      if (gap > allowed) {
+        settleRun(next);
+        stats.failures.push_back(where + ": trims " + std::to_string(gap) + " mm apart, above the tolerance " +
+                                 std::to_string(allowed) + " mm there; loop left open");
+        return;
+      }
+      // A run within one edge is bridged by its chord, not a gap.
+      if (lastEdge != nextEdge || run.empty()) stats.loopGapsClosed++;
+    }
+    emitChord(next, nextEdge);
+  };
+
+  Point2 lastEnd = anchor;
+  int lastEdge = edgeOf[(start + n - 1) % n];
+  for (size_t k = 0; k < n; k++) {
+    const size_t i = (start + k) % n;
+    if (degenerate[i]) {
+      dropped = true;
+      run.push_back(&curves[i]);
+      lastEnd = curveEnd(curves[i]);
+      lastEdge = edgeOf[i];
+      stats.degenerateTrimsDropped++;
+      if (exceeds(anchor, lastEnd, 1.001)) emitChord(lastEnd, edgeOf[i]);
+      continue;
+    }
+    if (k > 0) closeGap(&curves[i], lastEnd, lastEdge, edgeOf[i]);
+    out.push_back(curves[i]);
+    outEdge.push_back(edgeOf[i]);
+    anchor = lastEnd = curveEnd(curves[i]);
+    lastEdge = edgeOf[i];
+  }
+  if (out.empty()) {
+    stats.failures.push_back(where + ": every trim below the join tolerance; loop dropped");
+    curves.clear();
+    return false;
+  }
+  // The closing gap, back to the first written curve.
+  closeGap(&out.front(), lastEnd, lastEdge, outEdge.front());
+  if (dropped) approximated = true;
+  stats.trimApproximationMm = std::max(stats.trimApproximationMm, chordError);
+  curves = std::move(out);
+  return true;
+}
+
 // ---------------------------------------------------------------- extraction
 
 enum Section : int {
@@ -1278,7 +1486,13 @@ inline void extractPart(const TopoDS_Shape& shape, double linearTolerance, doubl
     if (face.Orientation() == TopAbs_REVERSED) flags |= kFlagReversed;
     if (adaptor.IsUClosed()) flags |= kFlagClosedU;
     if (adaptor.IsVClosed()) flags |= kFlagClosedV;
-    const bool untrimmed = BRep_Tool::NaturalRestriction(face);
+    // A face with no wire is bounded by its surface alone, as one with the
+    // natural restriction is (a closed surface unified into one face, such
+    // as a whole torus after ShapeUpgrade_UnifySameDomain).
+    const bool untrimmed = BRep_Tool::NaturalRestriction(face) || !TopExp_Explorer(face, TopAbs_WIRE).More();
+    // V5's join tolerance on the face's parameter box (face-table-v1.md § 14).
+    const double joinTolerance[2] = {std::max(1e-6, 1e-4 * (box[1] - box[0])),
+                                     std::max(1e-6, 1e-4 * (box[3] - box[2]))};
     if (untrimmed) flags |= kFlagUntrimmed;
 
     // Surface record: exact when the class has one, else a fit. A face that
@@ -1336,8 +1550,11 @@ inline void extractPart(const TopoDS_Shape& shape, double linearTolerance, doubl
           continue;
         }
         std::vector<TrimCurve> curves;
+        std::vector<int> edgeOf;  // a curve's edge, an index into loopEdges
+        const std::vector<TopoDS_Edge> loopEdges = trimEdgesOf(wire, face, stats);
         bool dropped = false;
-        for (const TopoDS_Edge& edge : trimEdgesOf(wire, face, stats)) {
+        for (size_t e = 0; e < loopEdges.size(); e++) {
+          const TopoDS_Edge& edge = loopEdges[e];
           try {
             std::vector<TrimCurve> piece = readPcurve(edge, face, adaptor, approximated, stats);
             if (map.mapped()) {
@@ -1345,6 +1562,7 @@ inline void extractPart(const TopoDS_Shape& shape, double linearTolerance, doubl
             } else {
               curves.insert(curves.end(), piece.begin(), piece.end());
             }
+            edgeOf.resize(curves.size(), static_cast<int>(e));
           } catch (const NoExactPath& error) {
             // The edge's curves would be missing from the loop: fatal (I7).
             dropped = true;
@@ -1362,6 +1580,11 @@ inline void extractPart(const TopoDS_Shape& shape, double linearTolerance, doubl
           continue;
         }
         if (dropped && failure == 0) failure = kFailTrimDropped;
+        edgeOf.resize(curves.size(), static_cast<int>(loopEdges.size()) - 1);
+        if (!conformLoop(curves, edgeOf, loopEdges, adaptor, map, joinTolerance, approximated, stats,
+                         "face " + std::to_string(ordinal) + " loop " + std::to_string(loopCount))) {
+          continue;
+        }
         std::array<double, 4> loopBox{INFINITY, -INFINITY, INFINITY, -INFINITY};
         faceLoops.u(table.curveCount + curveCount);
         faceLoops.u(static_cast<uint32_t>(curves.size()));
@@ -1611,6 +1834,8 @@ inline ReplicadFaceTableData ReplicadExtractFaceTable(
   reals[10] = table.stats.skippedWires;
   reals[11] = table.stats.unorderedLoops;
   reals[12] = table.stats.untrimmedLoopsDropped;
+  reals[13] = table.stats.degenerateTrimsDropped;
+  reals[14] = table.stats.loopGapsClosed;
   std::memcpy(result.bytesPtr_ + 256, reals, sizeof(reals));
 
   for (uint32_t i = 0; i < kSectionWords; i++) {

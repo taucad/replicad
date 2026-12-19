@@ -1,6 +1,6 @@
 {
   "name": "@taulabs/replicad-opencascadejs",
-  "version": "1.2.1-taulabs.3",
+  "version": "1.2.1-taulabs.4",
   "description": "OpencascadeJS custom build for replicad (Tau fork: SIMD without relaxed-simd, native WebAssembly exceptions)",
   "author": "Steve Genoud <steve@sgenoud.com>",
   "homepage": "",
