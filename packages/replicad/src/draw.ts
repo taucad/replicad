@@ -352,9 +352,7 @@ export class DrawingPen
   implements GenericSketcher<Drawing>
 {
   constructor(origin: Point2D = [0, 0]) {
-    super();
-    this.pointer = origin;
-    this.firstPoint = origin;
+    super(origin);
 
     this.pendingCurves = [];
   }

@@ -29,7 +29,7 @@ export * from "./export/assemblyExporter";
 // replace the star exports of the same names above: an explicit export takes
 // precedence over `export *`.
 export { setOperationCache, finderClauseLog } from "./operationCache";
-export { isLibraryObject } from "./libraryObjects";
+export { isLibraryObject, libraryVersion } from "./libraryObjects";
 export type { FinderClause } from "./operationCache";
 export {
   getOperationCache,

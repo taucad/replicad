@@ -116,8 +116,9 @@ const solidFromShellGenerator = (
  */
 export default class CompoundSketch implements SketchInterface {
   sketches: Sketch[];
+  /** Keeps its own copy of the list: changing `sketches` later changes nothing here. */
   constructor(sketches: Sketch[]) {
-    this.sketches = sketches;
+    this.sketches = [...sketches];
   }
 
   delete() {

@@ -61,6 +61,12 @@ function buildCornerFunction(
   return (first: Curve2D, second: Curve2D) => makeFn(first, second, radius);
 }
 
+/**
+ * A copy of a point the pen keeps: a pen never holds the caller's array, so
+ * writing to that array after the call does not move the pen.
+ */
+const keptPoint = ([x, y]: Point2D): Point2D => [x, y];
+
 export class BaseSketcher2d {
   protected pointer: Point2D;
   protected firstPoint: Point2D;
@@ -68,8 +74,8 @@ export class BaseSketcher2d {
   protected _nextCorner: null | ((f: Curve2D, s: Curve2D) => Curve2D[]);
 
   constructor(origin: Point2D = [0, 0]) {
-    this.pointer = origin;
-    this.firstPoint = origin;
+    this.pointer = keptPoint(origin);
+    this.firstPoint = this.pointer;
     this._nextCorner = null;
 
     this.pendingCurves = _libraryMade([]);
@@ -92,7 +98,7 @@ export class BaseSketcher2d {
    * @category Drawing State
    */
   get penPosition(): Point2D {
-    return this.pointer;
+    return keptPoint(this.pointer);
   }
 
   /**
@@ -123,8 +129,8 @@ export class BaseSketcher2d {
         "You can only move the pointer if there is no curve defined"
       );
 
-    this.pointer = point;
-    this.firstPoint = point;
+    this.pointer = keptPoint(point);
+    this.firstPoint = this.pointer;
     return this;
   }
 
@@ -146,7 +152,7 @@ export class BaseSketcher2d {
       this._convertToUV(this.pointer),
       this._convertToUV(point)
     );
-    this.pointer = point;
+    this.pointer = keptPoint(point);
     this.saveCurve(curve);
     return this;
   }
@@ -205,7 +211,7 @@ export class BaseSketcher2d {
         this._convertToUV(end)
       )
     );
-    this.pointer = end;
+    this.pointer = keptPoint(end);
     return this;
   }
 
@@ -244,7 +250,7 @@ export class BaseSketcher2d {
         this._convertToUV(end)
       )
     );
-    this.pointer = end;
+    this.pointer = keptPoint(end);
 
     return this;
   }
@@ -303,7 +309,7 @@ export class BaseSketcher2d {
       )
     );
 
-    this.pointer = end;
+    this.pointer = keptPoint(end);
     return this;
   }
 
@@ -376,7 +382,7 @@ export class BaseSketcher2d {
     }
 
     this.saveCurve(arc);
-    this.pointer = end;
+    this.pointer = keptPoint(end);
     return this;
   }
 
@@ -440,7 +446,7 @@ export class BaseSketcher2d {
       )
     );
 
-    this.pointer = end;
+    this.pointer = keptPoint(end);
     return this;
   }
 
@@ -690,9 +696,7 @@ export class BlueprintSketcher
   implements GenericSketcher<Blueprint>
 {
   constructor(origin: Point2D = [0, 0]) {
-    super();
-    this.pointer = origin;
-    this.firstPoint = origin;
+    super(origin);
 
     this.pendingCurves = [];
   }

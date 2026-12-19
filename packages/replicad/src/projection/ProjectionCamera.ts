@@ -9,6 +9,7 @@ import {
   Vector,
 } from "../geom";
 import type { BoundingBox } from "../geom";
+import { _changedInPlace } from "../libraryObjects";
 import { WrappingObj } from "../register";
 export type CubeFace = "front" | "back" | "top" | "bottom" | "left" | "right";
 export type ProjectionPlane =
@@ -112,6 +113,7 @@ export class ProjectionCamera extends WrappingObj<gp_Ax2> {
     const xAxis = defaultXDir(direction);
     const xDir = asDir(xAxis);
     this.wrapped.SetXDirection(xDir);
+    _changedInPlace(this);
     xDir.delete();
     xAxis.delete();
     direction.delete();
@@ -120,6 +122,7 @@ export class ProjectionCamera extends WrappingObj<gp_Ax2> {
   setPosition(position: Point) {
     const pnt = asPnt(position);
     this.wrapped.SetLocation(pnt);
+    _changedInPlace(this);
     pnt.delete();
     return this;
   }
@@ -127,6 +130,7 @@ export class ProjectionCamera extends WrappingObj<gp_Ax2> {
   setXAxis(xAxis: Direction) {
     const dir = asDir(xAxis);
     this.wrapped.SetYDirection(dir);
+    _changedInPlace(this);
     dir.delete();
     return this;
   }
@@ -134,6 +138,7 @@ export class ProjectionCamera extends WrappingObj<gp_Ax2> {
   setYAxis(yAxis: Direction) {
     const dir = asDir(yAxis);
     this.wrapped.SetYDirection(dir);
+    _changedInPlace(this);
     dir.delete();
     return this;
   }
@@ -148,6 +153,7 @@ export class ProjectionCamera extends WrappingObj<gp_Ax2> {
     const dir = direction.toDir();
 
     this.wrapped.SetDirection(dir);
+    _changedInPlace(this);
     [dir, direction, offset, position, lootAtPoint].forEach((value) =>
       value.delete()
     );
