@@ -411,6 +411,142 @@ for (const runtime of runtimes) {
     }
   );
 
+  // BRepMesh meshes a face from its wires, so a face with none (a whole
+  // torus unified into one face) got no triangle and vanished from the mesh.
+  variantTest("a face with no wire is meshed over its whole surface", async () => {
+    const oc = await init();
+    const shape = oc.BRepToolsWrapper.Read(
+      readFileSync(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "fixtures/face-table/torus-no-wire.brep"
+        ),
+        "utf8"
+      )
+    );
+    const faceResult = oc.ReplicadMeshExtractor.extract(
+      shape,
+      TOLERANCE,
+      ANGULAR_TOLERANCE,
+      false
+    );
+
+    try {
+      const faceMesh = readFaceMesh(oc, faceResult);
+      expect(faceMesh.groups.length).toBe(3);
+      expect(faceMesh.groups[2]).toBe(expectedFaceIds(oc, shape)[0]);
+      // The fixture's torus: centre (0, -68.8, 0), axis y, radii 18 and 0.8.
+      expect(faceMesh.groups[1]).toBe(faceMesh.triangles.length);
+      expect(faceMesh.triangles.length).toBeGreaterThan(300);
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (let index = 0; index < faceMesh.vertices.length; index += 3) {
+        const [x, y, z] = faceMesh.vertices.slice(index, index + 3);
+        const ring = Math.hypot(x, z) - 18;
+        expect(Math.abs(Math.hypot(ring, y + 68.8) - 0.8)).toBeLessThan(1e-4);
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
+      }
+      // The whole tube, not a part of it.
+      expect(maxY - minY).toBeGreaterThan(1.5);
+      expect(faceMesh.normals.length).toBe(faceMesh.vertices.length);
+    } finally {
+      faceResult.delete();
+      shape.delete();
+    }
+  });
+
+  // `clean: false` keeps a stored triangulation only when it is at least as
+  // fine as requested, for a face with no wire too (BRepMesh's own rule).
+  variantTest("a face with no wire is re-meshed when clean=false asks for finer", async () => {
+    const oc = await init();
+    const shape = oc.BRepToolsWrapper.Read(
+      readFileSync(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "fixtures/face-table/torus-no-wire.brep"
+        ),
+        "utf8"
+      )
+    );
+    const noBreak = new oc.ReplicadUserBreak(0, 0, false);
+    const triangles = (tolerance, clean) => {
+      const result = oc.ReplicadMeshExtractor.extractWithOptions(
+        shape,
+        tolerance,
+        ANGULAR_TOLERANCE,
+        true,
+        clean,
+        noBreak
+      );
+      try {
+        return result.getTrianglesSize() / 3;
+      } finally {
+        result.delete();
+      }
+    };
+    try {
+      const coarse = triangles(0.1, true);
+      const fine = triangles(0.001, true);
+      expect(fine).toBeGreaterThan(coarse * 4);
+      expect(triangles(0.1, true)).toBe(coarse);
+      // Finer than stored: re-meshed.
+      expect(triangles(0.001, false)).toBe(fine);
+      // Coarser than stored: the finer triangulation is kept.
+      expect(triangles(0.1, false)).toBe(fine);
+    } finally {
+      noBreak.delete();
+      shape.delete();
+    }
+  });
+
+  // The pass over faces with no wire takes the user break too: on a shape
+  // whose only face has no wire, a hook that breaks at its last poll stops
+  // the call with ReplicadUserBreakError.
+  variantTest("a face with no wire is meshed under the user break", async () => {
+    const oc = await init();
+    const shape = oc.BRepToolsWrapper.Read(
+      readFileSync(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "fixtures/face-table/torus-no-wire.brep"
+        ),
+        "utf8"
+      )
+    );
+    const byHook = new oc.ReplicadUserBreak(0, 0, true);
+    let polls = 0;
+    try {
+      oc.replicadUserBreak = () => {
+        polls++;
+        return false;
+      };
+      const unbroken = oc.ReplicadMeshExtractor.extractWithOptions(
+        shape, 0.01, ANGULAR_TOLERANCE, true, true, byHook
+      );
+      expect(unbroken.getTrianglesSize()).toBeGreaterThan(0);
+      unbroken.delete();
+      const total = polls;
+      expect(total).toBeGreaterThan(0);
+      polls = 0;
+      oc.replicadUserBreak = () => ++polls >= total;
+      let caught;
+      try {
+        oc.ReplicadMeshExtractor.extractWithOptions(
+          shape, 0.01, ANGULAR_TOLERANCE, true, true, byHook
+        ).delete();
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeDefined();
+      expect(oc.getExceptionMessage(caught)[0]).toMatch(/ReplicadUserBreakError/);
+    } finally {
+      delete oc.replicadUserBreak;
+      byHook.delete();
+      shape.delete();
+    }
+  });
+
   variantTest(
     "located face edges follow triangulation nodes in the face location",
     async () => {

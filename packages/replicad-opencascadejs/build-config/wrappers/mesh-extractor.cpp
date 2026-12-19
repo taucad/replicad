@@ -11,11 +11,19 @@
 // repeated faces in aggregate topology are observable output occurrences.
 
 #include <BRepAdaptor_Surface.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <BRep_Builder.hxx>
+#include <BRep_Tool.hxx>
+#include <Geom_Surface.hxx>
+#include <TopExp_Explorer.hxx>
+#include <TopoDS.hxx>
+#include <TopoDS_Face.hxx>
 #include <IMeshTools_Parameters.hxx>
 #include <BRepLProp_SLProps.hxx>
 #include <OSD_ThreadPool.hxx>
 #include <Precision.hxx>
+#include <Standard_Failure.hxx>
 #include <cstdlib>
 #include <vector>
 
@@ -226,6 +234,64 @@ inline std::vector<int32_t> ReplicadCollectFaceIds(const TopoDS_Shape& shape) {
   return ids;
 }
 
+// BRepMesh triangulates a face from its boundary, so a face with no wire (a
+// closed surface unified into one face, such as a whole torus after
+// ShapeUpgrade_UnifySameDomain) gets no triangle, and the mesh view loses it.
+// Such a face is bounded by its surface alone: it is meshed as the
+// natural-restriction face of that surface, built in the face's own frame,
+// and the triangulation is stored on the original face.
+//   - A stored triangulation is kept only when its deflection is at most the
+//     requested one, BRepMesh's own rule for the faces it meshes, so
+//     `clean: false` never keeps a coarser mesh than asked for.
+//   - Faces with any wire, or on an infinite surface, are left as they are.
+//   - An OCCT failure on one face loses that face only, as for any other
+//     face BRepMesh cannot mesh.
+//   - `indicator` (may be null) can break the pass between and inside faces;
+//     the caller throws on `WasBroken()`.
+inline void ReplicadMeshWirelessFaces(
+  const TopoDS_Shape& shape,
+  const IMeshTools_Parameters& parameters,
+  const Handle(ReplicadUserBreakIndicator)& indicator = Handle(ReplicadUserBreakIndicator)()
+) {
+  for (TopExp_Explorer explorer(shape, TopAbs_FACE); explorer.More(); explorer.Next()) {
+    if (!indicator.IsNull() && indicator->WasBroken()) return;
+    const TopoDS_Face& face = TopoDS::Face(explorer.Current());
+    if (TopExp_Explorer(face, TopAbs_WIRE).More()) continue;
+    TopLoc_Location location;
+    const Handle(Poly_Triangulation) stored = BRep_Tool::Triangulation(face, location);
+    if (!stored.IsNull() && stored->Deflection() <= parameters.Deflection) continue;
+    try {
+      // In the face's own frame: the triangulation is read back with the
+      // face's location, as BRepMesh's is.
+      TopoDS_Face bare = TopoDS::Face(face.Located(TopLoc_Location()).Oriented(TopAbs_FORWARD));
+      const Handle(Geom_Surface) surface = BRep_Tool::Surface(bare);
+      if (surface.IsNull()) continue;
+      double u0, u1, v0, v1;
+      surface->Bounds(u0, u1, v0, v1);
+      if (Precision::IsInfinite(u0) || Precision::IsInfinite(u1) ||
+          Precision::IsInfinite(v0) || Precision::IsInfinite(v1)) continue;
+      BRepBuilderAPI_MakeFace maker(surface, u0, u1, v0, v1, Precision::Confusion());
+      if (!maker.IsDone()) continue;
+      const TopoDS_Face natural = maker.Face();
+      IMeshTools_Parameters single = parameters;
+      single.InParallel = false;
+      TopLoc_Location naturalLocation;
+      if (indicator.IsNull()) {
+        BRepMesh_IncrementalMesh mesher(natural, single);
+      } else {
+        BRepMesh_IncrementalMesh mesher(natural, single, indicator->Start());
+        if (indicator->WasBroken()) return;
+      }
+      const Handle(Poly_Triangulation) triangulation =
+        BRep_Tool::Triangulation(natural, naturalLocation);
+      if (triangulation.IsNull()) continue;
+      BRep_Builder().UpdateFace(face, triangulation);
+    } catch (const Standard_Failure&) {
+      // This face stays without a new triangulation.
+    }
+  }
+}
+
 class ReplicadMeshExtractor {
 public:
   static void mesh(
@@ -242,6 +308,7 @@ public:
       false,
       angularTolerance,
       ReplicadConfigureThreadPool() > 1);
+    ReplicadMeshWirelessFaces(shape, mesher.Parameters());
   }
 
   static ReplicadMeshData extract(
@@ -278,6 +345,7 @@ public:
         false,
         angularTolerance,
         ReplicadConfigureThreadPool() > 1);
+      ReplicadMeshWirelessFaces(shape, mesher.Parameters());
       return;
     }
 
@@ -287,6 +355,8 @@ public:
     parameters.Relative = false;
     parameters.InParallel = ReplicadConfigureThreadPool() > 1;
     BRepMesh_IncrementalMesh mesher(shape, parameters, indicator->Start());
+    if (indicator->WasBroken()) throw ReplicadUserBreakError();
+    ReplicadMeshWirelessFaces(shape, parameters, indicator);
     if (indicator->WasBroken()) throw ReplicadUserBreakError();
   }
 
