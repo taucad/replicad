@@ -43,17 +43,19 @@ All values are little-endian.
 
 ### `f64[16]` at byte 256
 
-| Word     | Value                                                                                              |
-| -------- | -------------------------------------------------------------------------------------------------- |
-| 0 to 5   | Part box (min xyz, max xyz): the union of the face boxes. A face with a void box is left out of it |
-| 6        | `tolerance.trimApproximation` in mm (see "Approximated trims")                                     |
-| 7        | `tolerance.surfaceFit` in mm: the largest error of a fitted record, 0 when none                    |
-| 8        | Internal or external edges skipped                                                                 |
-| 9        | Slit edges skipped                                                                                 |
-| 10       | Wires skipped                                                                                      |
-| 11       | Loops kept in explorer order                                                                       |
-| 12       | Loops dropped on untrimmed faces                                                                   |
-| 13 to 15 | Reserved, 0                                                                                        |
+| Word   | Value                                                                                              |
+| ------ | -------------------------------------------------------------------------------------------------- |
+| 0 to 5 | Part box (min xyz, max xyz): the union of the face boxes. A face with a void box is left out of it |
+| 6      | `tolerance.trimApproximation` in mm (see "Approximated trims")                                     |
+| 7      | `tolerance.surfaceFit` in mm: the largest error of a fitted record, 0 when none                    |
+| 8      | Internal or external edges skipped                                                                 |
+| 9      | Slit edges skipped                                                                                 |
+| 10     | Wires skipped                                                                                      |
+| 11     | Loops kept in explorer order                                                                       |
+| 12     | Loops dropped on untrimmed faces                                                                   |
+| 13     | Trims below V5's join tolerance, dropped (see "Loop conformance")                                  |
+| 14     | Gaps between trims closed (see "Loop conformance")                                                 |
+| 15     | Reserved, 0                                                                                        |
 
 ## Sections
 
@@ -121,7 +123,7 @@ A face with a cause keeps its words, so the sections stay tiled and the buffer d
 - **Degree.** A kernel face whose degree is above 13 in either direction is fitted (§ 6). That covers a B-spline or Bézier face, and the profile of a revolution or an extrusion.
 - **Periodic B-spline faces.** The surface is segmented to the face's parameter box while it is still periodic, so a box that crosses the seam keeps its own parameters. When the patches do not cover the face's box (within 1e-7 of its span), the face is fitted.
 - **Fitted faces.** A face with no exact record gets a grid of bicubic patches in the kernel's parameter, flagged `fitted`. Its structure follows the geometry.
-- **Untrimmed faces.** An untrimmed face (`BRep_Tool::NaturalRestriction`) has no loops.
+- **Untrimmed faces.** An untrimmed face (`BRep_Tool::NaturalRestriction`, or a face with no wire) has no loops. A face with no wire is bounded by its surface alone: a closed surface that `ShapeUpgrade_UnifySameDomain` merged into one face, such as a whole torus, has none.
 - **Flags.** The per-face `fitted` and `approximatedTrims` flags and the per-part `closed` flag come from this writer and the kernel. Nothing is derived from edges.
 - **Seam edges.** A seam edge is closed on its one face (`BRep_Tool::IsClosed(edge, face)`). It is written with `faceB = NONE`, like a free edge: `NONE` covers both cases, and the buffer does not tell them apart.
 
@@ -159,3 +161,14 @@ When a trim's error exceeds the **ceiling of 1e-3 mm**, its piece count is multi
 - a kernel pcurve approximation still over the ceiling is recorded in word 6 as it is.
 
 So the structure stays the same while the kernel's topology and knot structure do and no trim crosses the ceiling. A kernel B-spline record follows its knot structure. That is face-table-v1 § 9's limit, not this writer's.
+
+### Loop conformance
+
+Every loop meets rule V5 of face-table-v1 § 14 in the face's written `(u, v)`. The join tolerance is `tol_u = max(1e-6, 1e-4 × (u1 − u0))` from the face box, and the same in `v`. The kernel guarantees neither half of the rule: a knot span, an approximated piece or a short edge can be far below that resolution, and the pcurves of two edges meet only within their shared vertex's tolerance.
+
+- **Degenerate trims.** A trim whose parameter box is within the tolerance in both directions (with a margin of 1.001 for `f32` rounding) is dropped. A run of them is replaced by lines (chords) from the last kept point. A chord is emitted as soon as it spans more than 1.001 times the tolerance, so a chord is never degenerate itself. The largest 3D distance between a dropped trim (at its middle and its end) and the segment that replaced it goes to `f64` word 6, and the face is flagged `approximatedTrims`. Word 13 counts the dropped trims.
+- **Gaps above the tolerance.** Where two edges' trims meet with a gap above 1.001 times the tolerance, the gap is closed with a line only when the two ends are, on the surface, within twice the largest of the shared vertex's and the two edges' tolerances. Otherwise the loop is left open, so the table is refused, and a diagnostics line gives both distances.
+- **Gaps near the tolerance.** A gap above half the tolerance and at most 1.001 times it is closed by moving the next trim's first point onto the previous end (or the previous trim's last point, when the next is an arc), so `f32` rounding cannot open the loop.
+- **A loop entirely below the tolerance** is dropped, with a diagnostics line.
+
+Word 14 counts the gaps closed. A loop that already met V5 is written unchanged.
