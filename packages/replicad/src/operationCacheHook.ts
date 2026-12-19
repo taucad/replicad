@@ -55,6 +55,13 @@ export interface OperationRequest<T> {
    * The arguments as `compute` runs with them: each one passed through
    * {@link OperationCache.resolve}, with its callbacks wrapped. `args` itself
    * when the cache has neither `resolve` nor `read`, or when nothing changed.
+   *
+   * `compute` reads this array when it runs, and it is never the caller's
+   * own. Before calling `compute`, a cache may replace a finder callback at a
+   * {@link finderArgs} position with one that calls the same clauses on the
+   * finder it is given, for example a replay of the clauses it recorded from
+   * the callback, so that the selection is the one it keyed and the caller's
+   * callback runs once. Nothing else may be changed.
    */
   readonly resolved: readonly unknown[];
   /**

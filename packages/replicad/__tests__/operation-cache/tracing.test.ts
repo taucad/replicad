@@ -940,7 +940,7 @@ describe("W23 inert without a tracer", () => {
       Object.getOwnPropertyDescriptor(VectorClass.prototype, "x")!.get,
       Object.getOwnPropertyDescriptor(
         replicad.EdgeFinder.prototype,
-        "shouldKeep"
+        "applyFilter"
       )!.value,
     ];
     const clause = Object.getOwnPropertyDescriptor(
@@ -953,7 +953,7 @@ describe("W23 inert without a tracer", () => {
       Object.getOwnPropertyDescriptor(VectorClass.prototype, "x")!.get,
       Object.getOwnPropertyDescriptor(
         replicad.EdgeFinder.prototype,
-        "shouldKeep"
+        "applyFilter"
       )!.value,
     ]).toEqual(before);
     // Finder clauses are logged for `finderClauseLog` with any cache, and

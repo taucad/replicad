@@ -319,6 +319,196 @@ describe("finder clause logs", () => {
     }
   });
 
+  test("a log refuses a finder whose selection it cannot describe (rev6)", () => {
+    setOperationCache(recordingCache().cache);
+    const box = makeBaseBox(10, 10, 10);
+    // B1: a subclass, an own member, an own member on a built finder, and a
+    // finder class changed after the cache was installed.
+    class Sub extends EdgeFinder {}
+    expect(finderClauseLog(new Sub().inDirection("X"))).toBeUndefined();
+    const own = new EdgeFinder().inDirection("X");
+    expect(finderClauseLog(own)).toHaveLength(1);
+    own.shouldKeep = () => true;
+    expect(finderClauseLog(own)).toBeUndefined();
+    const built = new EdgeFinder().either([
+      (f) => {
+        f.shouldKeep = () => true;
+        return f.inDirection("X");
+      },
+    ]);
+    expect(finderClauseLog(built)).toBeUndefined();
+    const patched = new EdgeFinder().inDirection("X");
+    const { shouldKeep } = EdgeFinder.prototype;
+    EdgeFinder.prototype.shouldKeep = () => true;
+    try {
+      expect(finderClauseLog(patched)).toBeUndefined();
+    } finally {
+      EdgeFinder.prototype.shouldKeep = shouldKeep;
+    }
+    // S2: a filter replaced in place, or the filters array replaced.
+    const replaced = new EdgeFinder().inDirection("X").ofLength(10);
+    const filters = (replaced as unknown as { filters: unknown[] }).filters;
+    filters[1] = filters[0];
+    expect(finderClauseLog(replaced)).toBeUndefined();
+    const swapped = new EdgeFinder().inDirection("X");
+    (swapped as unknown as { filters: unknown[] }).filters = [
+      ...(swapped as unknown as { filters: unknown[] }).filters,
+    ];
+    expect(finderClauseLog(swapped)).toBeUndefined();
+    const proxied = new EdgeFinder();
+    (proxied as unknown as { filters: unknown[] }).filters = new Proxy([], {});
+    expect(finderClauseLog(proxied.inDirection("X"))).toBeUndefined();
+    // S1: an argument that is not plain data.
+    const accessor = [1, 0, 0];
+    Object.defineProperty(accessor, 0, { get: () => 1, enumerable: true });
+    expect(
+      finderClauseLog(new EdgeFinder().inDirection(accessor as [number, number, number]))
+    ).toBeUndefined();
+    class Points extends Array<number> {}
+    expect(
+      finderClauseLog(
+        new EdgeFinder().inDirection(Points.from([1, 0, 0]) as unknown as [number, number, number])
+      )
+    ).toBeUndefined();
+    expect(
+      finderClauseLog(new EdgeFinder().ofLength((length) => length > 1))
+    ).toBeUndefined();
+    [own, built, patched, replaced, swapped, box].forEach((value) => value.delete());
+  });
+
+  test("the library selects with the values the log holds (rev6 S1)", () => {
+    setOperationCache(recordingCache().cache);
+    const box = makeBaseBox(30, 20, 10);
+    const count = (finder: EdgeFinder) =>
+      bypassOperationCache(() => {
+        const found = finder.find(box);
+        found.forEach((edge) => edge.delete());
+        return found.length;
+      });
+    // A clause user code calls while an argument is read comes first in the
+    // log, as its filter does.
+    const early = new EdgeFinder();
+    let fired = false;
+    const direction = new Proxy([1, 0, 0], {
+      getOwnPropertyDescriptor(target, key) {
+        if (!fired && key === "0") {
+          fired = true;
+          early.inPlane("XY", 10);
+        }
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    early.inDirection(direction as [number, number, number]);
+    expect(finderClauseLog(early)).toEqual([
+      ["inPlane", ["XY", 10], 2],
+      ["inDirection", [[1, 0, 0]], 3],
+    ]);
+    expect(count(early)).toBe(2);
+    // An argument read once: a later read that differs is never seen.
+    let reads = 0;
+    const changing = new Proxy([1, 0, 0], {
+      getOwnPropertyDescriptor(target, key) {
+        if (key === "0") reads += 1;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+      get(target, key, receiver) {
+        if (key === "0" && reads > 1) return 0;
+        if (key === "1") return reads > 1 ? 1 : 0;
+        return Reflect.get(target, key, receiver) as unknown;
+      },
+    });
+    const once = new EdgeFinder().inDirection(changing as [number, number, number]);
+    expect(finderClauseLog(once)).toEqual([["inDirection", [[1, 0, 0]], 1]]);
+    expect(count(once)).toBe(4);
+    // A kept array follows the caller's array when it changes, as it does
+    // with no cache, and its log is void.
+    const edges = bypassOperationCache(() => box.edges);
+    const inList = new EdgeFinder().inList(edges.slice(0, 2));
+    const list = edges.slice(0, 2);
+    const listed = new EdgeFinder().inList(list);
+    expect(count(listed)).toBe(2);
+    list.pop();
+    expect(count(listed)).toBe(1);
+    expect(finderClauseLog(listed)).toBeUndefined();
+    expect(finderClauseLog(inList)).toHaveLength(1);
+    [early, once, inList, listed, box, ...edges].forEach((value) => value.delete());
+  });
+
+  test("each rev6 case keyed by its log equals reuse off", () => {
+    const top = (finder: EdgeFinder) =>
+      Object.assign(finder, {
+        shouldKeep(this: EdgeFinder, edge: Parameters<EdgeFinder["shouldKeep"]>[0]) {
+          const point = edge.startPoint;
+          const z = point.z;
+          point.delete();
+          return EdgeFinder.prototype.shouldKeep.call(this, edge) && z > 5;
+        },
+      });
+    class AtHeight extends EdgeFinder {
+      constructor(private readonly z: number) {
+        super();
+      }
+      override shouldKeep(edge: Parameters<EdgeFinder["shouldKeep"]>[0]): boolean {
+        const point = edge.startPoint;
+        const z = point.z;
+        point.delete();
+        return super.shouldKeep(edge) && Math.abs(z - this.z) < 1e-6;
+      }
+    }
+    const box = () => makeBaseBox(30, 20, 10);
+    const models: Record<string, (p: number) => AnyShape> = {
+      subclass: (p) =>
+        box().fillet({ radius: 1, filter: new AtHeight(p * 10).inDirection("X") }),
+      own: (p) => {
+        const filter = new EdgeFinder().inDirection("X");
+        return box().fillet({ radius: 1, filter: p === 1 ? top(filter) : filter });
+      },
+      built: (p) =>
+        box().fillet({
+          radius: 1,
+          filter: new EdgeFinder().either([
+            (e) => (p === 1 ? top(e) : e).inDirection("X"),
+          ]),
+        }),
+      replaced: (p) => {
+        const filter = new EdgeFinder().inDirection("X").ofLength(30);
+        if (p === 1) {
+          const other = new EdgeFinder().inDirection("X").inPlane("XY", 10);
+          (filter as unknown as { filters: unknown[] }).filters[1] = (
+            other as unknown as { filters: unknown[] }
+          ).filters.at(-1);
+        }
+        return box().fillet({ radius: 1, filter });
+      },
+      kept: (p) => {
+        const shape = box();
+        const edges = bypassOperationCache(() => shape.edges);
+        const filter = new EdgeFinder().inList(edges);
+        if (p === 1) edges.splice(0, 4);
+        return shape.fillet({ radius: 1, filter });
+      },
+    };
+    for (const [name, model] of Object.entries(models)) {
+      const off = [0, 1].map((p) => {
+        const shape = model(p);
+        const print = fingerprint([shape]);
+        shape.delete();
+        return print;
+      });
+      expect(off[0], name).not.toEqual(off[1]);
+      const cache = createTestCache();
+      setOperationCache(cache.cache);
+      const on = [0, 1, 0, 1].map((p) => {
+        cache.beginBuild();
+        const shape = model(p);
+        return bypassOperationCache(() => fingerprint([shape]));
+      });
+      setOperationCache(undefined);
+      cache.dispose();
+      expect(on, name).toEqual([off[0], off[1], off[0], off[1]]);
+    }
+  });
+
   test("a predicate, a deletion or a change made with no cache leaves no log", () => {
     const before = new EdgeFinder().inDirection("Z");
     setOperationCache(recordingCache().cache);

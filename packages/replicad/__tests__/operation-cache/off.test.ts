@@ -152,7 +152,8 @@ describe("I2 / G-E6 zero hook work when off", () => {
         expected.add(`${name}.${key}`);
       }
     }
-    // Logged for `finderClauseLog`: finder clauses, `clone` and `delete`.
+    // Logged for `finderClauseLog`: finder clauses, `clone` and `delete`;
+    // `shouldKeep` (and `find`) refresh the arrays a clause keeps.
     const logged = new Set<string>([
       ...finderClauses.value,
       ...finderClauses.combinator,
@@ -166,6 +167,8 @@ describe("I2 / G-E6 zero hook work when off", () => {
       for (const member of Object.keys(entry.members))
         if (logged.has(member)) expected.add(`${name}.${member}`);
     }
+    for (const name of ["EdgeFinder", "FaceFinder", "CornerFinder"])
+      expected.add(`${name}.shouldKeep`);
     expect(installed).toEqual([...expected].sort());
 
     // Replacing the cache keeps the routing; removing it restores everything.
