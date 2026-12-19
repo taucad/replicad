@@ -41,7 +41,8 @@ import type { FinderFunction } from "./finders/definitions";
 import { fillet2D, chamfer2D } from "./blueprints/customCorners";
 import { edgeToCurve, edgeToCurveOnPlane } from "./curves";
 import { ocScope } from "./register";
-import { _resolveReturn } from "./operationCacheHook";
+import { _resolveReturn, _runStep, _stepWanted } from "./operationCacheHook";
+import { _libraryMade, _plainCopy } from "./libraryObjects";
 import { BSplineApproximationConfig } from "./shapeHelpers";
 import { approximateForSVG } from "./blueprints/approximations";
 import { SingleFace } from "./finders";
@@ -351,9 +352,7 @@ export class DrawingPen
   implements GenericSketcher<Drawing>
 {
   constructor(origin: Point2D = [0, 0]) {
-    super();
-    this.pointer = origin;
-    this.firstPoint = origin;
+    super(origin);
 
     this.pendingCurves = [];
   }
@@ -568,14 +567,25 @@ export const drawParametricFunction = (
   approximationConfig: BSplineApproximationConfig = {}
 ): Drawing => {
   const stepSize = (stop - start) / pointsCount;
+  // Each point is read once, into a copy the step keys and the kernel uses.
   const points = [...Array(pointsCount + 1).keys()].map((t) => {
-    return _resolveReturn(
-      "drawParametricFunction",
-      func(start + t * stepSize)
+    return _plainCopy(
+      _resolveReturn("drawParametricFunction", func(start + t * stepSize))
     );
   });
 
-  return drawPointsInterpolation(points, approximationConfig, { closeShape });
+  // The approximation is read once too (the default one included).
+  const config = _plainCopy(approximationConfig);
+  const interpolate = () =>
+    drawPointsInterpolation(points, config, { closeShape });
+  if (!_stepWanted()) return interpolate();
+  // Keyed on the sampled points: the callback has run.
+  return _runStep({
+    op: "drawParametricFunction",
+    receiver: undefined,
+    values: () => _libraryMade([_libraryMade(points), config, closeShape]),
+    compute: interpolate,
+  });
 };
 
 const edgesToDrawing = (edges: Edge[]): Drawing => {

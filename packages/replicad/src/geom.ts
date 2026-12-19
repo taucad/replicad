@@ -1,6 +1,7 @@
 import { WrappingObj, ocScope } from "./register.js";
 import { DEG2RAD, RAD2DEG } from "./constants.js";
 import { getOC } from "./oclib.js";
+import { _changedInPlace, _libraryMade } from "./libraryObjects.js";
 
 import type {
   gp_Ax1,
@@ -415,6 +416,7 @@ export class Transformation extends WrappingObj<gp_Trsf> {
 
     try {
       this.wrapped.SetTranslation(translation.wrapped);
+      _changedInPlace(this);
     } finally {
       translation.delete();
     }
@@ -432,6 +434,7 @@ export class Transformation extends WrappingObj<gp_Trsf> {
     const axis = new this.oc.gp_Ax1(origin, dir);
 
     this.wrapped.SetRotation(axis, angle * DEG2RAD);
+    _changedInPlace(this);
     axis.delete();
     dir.delete();
     origin.delete();
@@ -462,6 +465,7 @@ export class Transformation extends WrappingObj<gp_Trsf> {
 
       const mirrorAxis = r(makeAx2(origin, direction));
       this.wrapped.SetMirror(mirrorAxis);
+      _changedInPlace(this);
     } finally {
       r.dispose();
     }
@@ -472,12 +476,14 @@ export class Transformation extends WrappingObj<gp_Trsf> {
   scale(center: Point, scale: number): this {
     const pnt = asPnt(center);
     this.wrapped.SetScale(pnt, scale);
+    _changedInPlace(this);
     pnt.delete();
     return this;
   }
 
   inverse(): this {
     this.wrapped.Invert();
+    _changedInPlace(this);
     return this;
   }
 
@@ -500,6 +506,7 @@ export class Transformation extends WrappingObj<gp_Trsf> {
           : makeAx3(toSystem.origin, toSystem.zDir, toSystem.xDir)
       );
       this.wrapped.SetTransformation(fromAx, toAx);
+      _changedInPlace(this);
     } finally {
       r.dispose();
     }
@@ -578,6 +585,7 @@ export class Plane {
     this.yDir = this.zDir.cross(this.xDir).normalize();
 
     this.origin = new Vector(origin);
+    _libraryMade(this);
   }
 
   delete(): void {
@@ -856,6 +864,7 @@ export class BoundingBox extends WrappingObj<Bnd_Box> {
 
   add(other: BoundingBox) {
     this.wrapped.Add(other.wrapped);
+    _changedInPlace(this);
   }
 
   isOut(other: BoundingBox): boolean {

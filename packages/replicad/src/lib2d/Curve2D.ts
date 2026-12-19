@@ -7,6 +7,7 @@ import { CurveType, findCurveType } from "../definitionMaps";
 import precisionRound from "../utils/precisionRound";
 import { getOC } from "../oclib.js";
 import { ocScope, WrappingObj } from "../register.js";
+import { _changedInPlace } from "../libraryObjects";
 import zip from "../utils/zip.js";
 
 import { BoundingBox2d } from "./BoundingBox2d.js";
@@ -153,6 +154,7 @@ export class Curve2D extends WrappingObj<Geom2d_Curve> {
 
   reverse(): void {
     this.innerCurve.Reverse();
+    _changedInPlace(this);
   }
 
   private distanceFromPoint(point: Point2D): number {

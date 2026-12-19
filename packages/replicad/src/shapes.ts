@@ -77,6 +77,7 @@ import {
   _stepWanted,
   getOperationCache,
 } from "./operationCacheHook";
+import { _libraryMade, _plainCopy } from "./libraryObjects";
 import { downcast, iterTopo, shapeType } from "./shapeFunctions/topology.js";
 import { makeCaster } from "./shapeFunctions/casting.js";
 
@@ -1012,11 +1013,12 @@ export class _3DShape<Type extends TopoDS_Shape>
       op: "Shape.shell",
       receiver: this,
       deterministicErrors: true,
-      values: () => [
-        _selectedOrdinals(this, "face", filteredFaces),
-        thickness,
-        tol,
-      ],
+      values: () =>
+        _libraryMade([
+          _selectedOrdinals(this, "face", filteredFaces),
+          thickness,
+          tol,
+        ]),
       compute: shell,
     });
   }
@@ -1070,8 +1072,13 @@ export class _3DShape<Type extends TopoDS_Shape>
     // Keyed on the edges the finder selected and their radii. The selection
     // deletes each edge handle once iterated, so keep copies.
     const selected: SelectedEdge<FilletRadius>[] = [];
+    // A radius a callback returned is read once, into a copy the step keys
+    // and the kernel uses.
     for (const { edge, radius } of selectedEdges)
-      selected.push({ edge: downcast(edge) as TopoDS_Edge, radius });
+      selected.push({
+        edge: downcast(edge) as TopoDS_Edge,
+        radius: _plainCopy(radius),
+      });
     try {
       return _runStep({
         op: "Shape.fillet",
@@ -1168,11 +1175,15 @@ export class _3DShape<Type extends TopoDS_Shape>
     if (!_stepWanted()) return chamfer(chamfers);
     // As for fillet: keyed on the selection, on copies of its edge handles.
     const selected: ChamferEdgeConfig[] = [];
-    for (const config of chamfers)
-      selected.push({
-        ...config,
-        edge: downcast(config.edge as TopoDS_Edge) as TopoDS_Edge,
-      });
+    // Values a callback returned are read once, into copies the step keys
+    // and the kernel use.
+    for (const config of chamfers) {
+      const copy: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(config))
+        copy[key] = key === "edge" || key === "face" ? value : _plainCopy(value);
+      copy.edge = downcast(config.edge as TopoDS_Edge) as TopoDS_Edge;
+      selected.push(copy as unknown as ChamferEdgeConfig);
+    }
     try {
       return _runStep({
         op: "Shape.chamfer",
@@ -1240,11 +1251,12 @@ export class _3DShape<Type extends TopoDS_Shape>
       op: "Shape.draft",
       receiver: this,
       deterministicErrors: true,
-      values: () => [
-        _selectedOrdinals(this, "face", faces),
-        angle,
-        neutralPlane,
-      ],
+      values: () =>
+        _libraryMade([
+          _selectedOrdinals(this, "face", faces),
+          angle,
+          neutralPlane,
+        ]),
       compute: draft,
     });
   }

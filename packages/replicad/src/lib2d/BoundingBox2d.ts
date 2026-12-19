@@ -1,5 +1,6 @@
 import { ocScope, WrappingObj } from "../register.js";
 import { getOC } from "../oclib.js";
+import { _changedInPlace } from "../libraryObjects";
 import type { Bnd_Box2d } from "replicad-opencascadejs";
 
 import { Point2D } from "./definitions.js";
@@ -56,6 +57,7 @@ export class BoundingBox2d extends WrappingObj<Bnd_Box2d> {
 
   add(other: BoundingBox2d) {
     this.wrapped.Add(other.wrapped);
+    _changedInPlace(this);
   }
 
   isOut(other: BoundingBox2d): boolean {

@@ -9,6 +9,7 @@ import { iterTopo } from "./shapeFunctions/topology.js";
 import { getOC } from "./oclib.js";
 import { HASH_CODE_MAX } from "./constants.js";
 import type { TopoDS_Shape } from "replicad-opencascadejs";
+import { _libraryMade } from "./libraryObjects";
 
 /**
  * How an operation treats its receiver.
@@ -18,7 +19,10 @@ import type { TopoDS_Shape } from "replicad-opencascadejs";
  *   arguments). A cache that reuses a result calls `consume` so the caller
  *   sees the same deletions as when the operation runs.
  * - `mutates`: the operation changes its receiver (pens, sketchers, finders,
- *   setters). It always runs; the receiver's identity advances.
+ *   setters). It always runs; the receiver's identity advances. A routed
+ *   constructor (`new Sketch`, op `new <Class>`, no receiver) is `mutates`
+ *   too: it wraps its arguments and takes them over, so it always runs, and
+ *   its result's identity is the call.
  * - `alias`: the result is a new handle on the receiver's geometry (`clone`).
  */
 export type OperationEffect = "pure" | "consumes" | "mutates" | "alias";
@@ -29,7 +33,8 @@ export type OperationEffect = "pure" | "consumes" | "mutates" | "alias";
  */
 export interface OperationRequest<T> {
   /**
-   * `Class.method`, `set:Class.property` or the exported function name. The
+   * `Class.method`, `set:Class.property`, `new Class` for a routed
+   * constructor, or the exported function name. The
    * class part names the table entry (`Shape` for every shape class, `Pen`
    * for every 2D pen).
    */
@@ -51,6 +56,17 @@ export interface OperationRequest<T> {
    * The arguments as `compute` runs with them: each one passed through
    * {@link OperationCache.resolve}, with its callbacks wrapped. `args` itself
    * when the cache has neither `resolve` nor `read`, or when nothing changed.
+   *
+   * `compute` and `consume` read this array when they run, and it is never
+   * the caller's own. Before calling `compute`, a cache may replace an
+   * argument with a copy that holds the same values, so that the library
+   * runs with exactly what the cache read and keyed, and reads nothing user
+   * code supplied again: plain arrays and objects copied, a `Vector` or a
+   * `Plane` as a new one with the same coordinates, and library objects
+   * (shapes, finders) by reference. It may also replace a finder callback
+   * at a {@link finderArgs} position with one that returns the finder the
+   * cache already ran that callback on, so that the callback runs once.
+   * Nothing else may be changed.
    */
   readonly resolved: readonly unknown[];
   /**
@@ -193,6 +209,19 @@ export interface ResolveSite {
 
 let activeCache: OperationCache | undefined;
 let depth = 0;
+/** Counts the operations handed to a cache; see {@link _currentOperation}. */
+let operationSerial = 0;
+let currentOperation: number | undefined;
+
+/**
+ * The operation user code called that the installed cache is handling now
+ * (a number no other one had), or `undefined` outside one.
+ *
+ * @ignore Used by operationCache.ts.
+ */
+export function _currentOperation(): number | undefined {
+  return currentOperation;
+}
 /**
  * Resolution and reads apply to user code only: code that runs at
  * `userDepth` (0, or the depth at which the library invoked a user
@@ -481,13 +510,20 @@ export function _runOperation<T>(
   if (!cache) return request.compute();
   if (depth > 0) return bypassOperationCache(request.compute);
   const { compute, freshState, consume } = request;
-  return cache.operation({
-    ...request,
-    resolved: request.resolved ?? request.args,
-    compute: () => bypassOperationCache(compute),
-    freshState: freshState && (() => bypassOperationCache(freshState)),
-    consume: consume && (() => bypassOperationCache(consume)),
-  });
+  const outer = currentOperation;
+  operationSerial += 1;
+  currentOperation = operationSerial;
+  try {
+    return cache.operation({
+      ...request,
+      resolved: request.resolved ?? request.args,
+      compute: () => bypassOperationCache(compute),
+      freshState: freshState && (() => bypassOperationCache(freshState)),
+      consume: consume && (() => bypassOperationCache(consume)),
+    });
+  } finally {
+    currentOperation = outer;
+  }
 }
 
 /**
@@ -530,24 +566,31 @@ export function elementOrdinals(
 ): number[] | undefined {
   const oc = getOC();
   const index = new Map<number, Array<[TopoDS_Shape, number]>>();
-  let position = 0;
-  for (const item of iterTopo(owner, kind)) {
-    const hash = oc.ReplicadShapeHasher.HashCode(item, HASH_CODE_MAX);
-    const bucket = index.get(hash);
-    if (bucket) bucket.push([item, position]);
-    else index.set(hash, [[item, position]]);
-    position += 1;
+  // `iterTopo` hands over each handle it yields: delete them all once read.
+  const owned: TopoDS_Shape[] = [];
+  try {
+    let position = 0;
+    for (const item of iterTopo(owner, kind)) {
+      owned.push(item);
+      const hash = oc.ReplicadShapeHasher.HashCode(item, HASH_CODE_MAX);
+      const bucket = index.get(hash);
+      if (bucket) bucket.push([item, position]);
+      else index.set(hash, [[item, position]]);
+      position += 1;
+    }
+    const result: number[] = [];
+    for (const element of elements) {
+      const bucket = index.get(
+        oc.ReplicadShapeHasher.HashCode(element, HASH_CODE_MAX)
+      );
+      const found = bucket?.find(([candidate]) => candidate.IsSame(element));
+      if (!found) return undefined;
+      result.push(found[1]);
+    }
+    return _libraryMade(result);
+  } finally {
+    owned.forEach((item) => item.delete());
   }
-  const result: number[] = [];
-  for (const element of elements) {
-    const bucket = index.get(
-      oc.ReplicadShapeHasher.HashCode(element, HASH_CODE_MAX)
-    );
-    const found = bucket?.find(([candidate]) => candidate.IsSame(element));
-    if (!found) return undefined;
-    result.push(found[1]);
-  }
-  return result;
 }
 
 type Wrapped = { wrapped: TopoDS_Shape };
@@ -573,7 +616,10 @@ export function _selectedEdgeValues(
     "edge",
     selected.map(({ edge }) => edge)
   );
-  return ordinals && [ordinals, selected.map(({ radius }) => radius)];
+  return (
+    ordinals &&
+    _libraryMade([ordinals, _libraryMade(selected.map(({ radius }) => radius))])
+  );
 }
 
 /**
@@ -590,7 +636,7 @@ export function _selectedChamferValues(
     configs.map((config) => config.edge as TopoDS_Shape | Wrapped)
   );
   if (!edges) return undefined;
-  const values: unknown[] = [edges];
+  const values: unknown[] = _libraryMade([edges]);
   for (const config of configs) {
     const { edge: _edge, face, ...rest } = config;
     let faceOrdinal: number[] | null = null;
@@ -599,7 +645,7 @@ export function _selectedChamferValues(
       if (!found) return undefined;
       faceOrdinal = found;
     }
-    values.push([faceOrdinal, rest]);
+    values.push(_libraryMade([faceOrdinal, _libraryMade(rest)]));
   }
   return values;
 }

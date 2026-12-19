@@ -11,8 +11,9 @@ import Sketch from "./Sketch";
 export default class Sketches {
   sketches: Array<Sketch | CompoundSketch>;
 
+  /** Keeps its own copy of the list: changing `sketches` later changes nothing here. */
   constructor(sketches: Array<Sketch | CompoundSketch>) {
-    this.sketches = sketches;
+    this.sketches = [...sketches];
   }
 
   wires(): AnyShape {

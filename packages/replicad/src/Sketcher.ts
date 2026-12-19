@@ -2,6 +2,7 @@ import { Plane, PlaneName, Point, Vector } from "./geom";
 import { makePlane } from "./geomHelpers";
 import { ocScope } from "./register";
 import { DEG2RAD, RAD2DEG } from "./constants";
+import { _libraryMade } from "./libraryObjects";
 import { distance2d, polarAngle2d, polarToCartesian, Point2D } from "./lib2d";
 import {
   makeLine,
@@ -48,8 +49,9 @@ export default class Sketcher implements GenericSketcher<Sketch> {
     this.pointer = new Vector(this.plane.origin);
     this.firstPoint = new Vector(this.plane.origin);
 
-    this.pendingEdges = [];
+    this.pendingEdges = _libraryMade([]);
     this._mirrorWire = false;
+    _libraryMade(this);
   }
 
   /**

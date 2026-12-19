@@ -16,6 +16,11 @@ import {
 import { Face, Shape3D, Wire } from "../shapes.js";
 import { ExtrudeUntilOptions, SketchInterface } from "./lib.js";
 import { _runStep, _stepWanted, _userCallback } from "../operationCacheHook";
+import {
+  _changedInPlace,
+  _libraryMade,
+  _plainCopy,
+} from "../libraryObjects";
 
 /**
  * A line drawing to be acted upon. It defines directions to be acted upon by
@@ -64,6 +69,7 @@ export default class Sketch implements SketchInterface {
     if (!newFace) this._baseFace = newFace;
     else this._baseFace = newFace.clone();
     if (previous && previous !== this._baseFace) previous.delete();
+    _changedInPlace(this);
   }
 
   delete(): void {
@@ -91,6 +97,7 @@ export default class Sketch implements SketchInterface {
     const previous = this._defaultOrigin;
     this._defaultOrigin = new Vector(newOrigin);
     previous?.delete();
+    _changedInPlace(this);
   }
 
   get defaultDirection(): Vector {
@@ -102,6 +109,7 @@ export default class Sketch implements SketchInterface {
     const previous = this._defaultDirection;
     this._defaultDirection = new Vector(newDirection);
     previous?.delete();
+    _changedInPlace(this);
   }
 
   /**
@@ -272,9 +280,12 @@ export default class Sketch implements SketchInterface {
     // sweep consumes the sketch it returns.
     const sketch = r(stepWanted ? _userCallback(makeSketch) : makeSketch());
 
+    // The configuration is read once, into a copy the step keys and the
+    // sweep uses.
+    const sweepCopy = _plainCopy(sweepConfig);
     const config: GenericSweepConfig = {
       forceProfileSpineOthogonality: true,
-      ...sweepConfig,
+      ...sweepCopy,
     };
     if (this.baseFace) {
       config.support = this.baseFace.wrapped;
@@ -289,7 +300,8 @@ export default class Sketch implements SketchInterface {
     return _runStep({
       op: "Sketch.sweepSketch",
       receiver: this,
-      values: () => [sketch, sweepConfig, this.baseFace ?? null],
+      values: () =>
+        _libraryMade([sketch, sweepCopy, this.baseFace ?? null]),
       compute: sweep,
       consume: () => this.delete(),
     });

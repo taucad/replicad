@@ -12,7 +12,11 @@ import {
   type OperationRequest,
 } from "../../src/index";
 import * as shapeHelpers from "../../src/shapeHelpers";
-import { classEffects, ROUTED_FUNCTION_NAMES } from "../../src/operationEffects";
+import {
+  classEffects,
+  finderClauses,
+  ROUTED_FUNCTION_NAMES,
+} from "../../src/operationEffects";
 import { routeFunction } from "../../src/operationCache";
 import { corpus, deleteAll, finderClosure } from "./models";
 import { createTestCache } from "./testCache";
@@ -148,6 +152,23 @@ describe("I2 / G-E6 zero hook work when off", () => {
         expected.add(`${name}.${key}`);
       }
     }
+    // Logged for `finderClauseLog`: finder clauses, `clone` and `delete`;
+    // `shouldKeep` (and `find`) refresh the arrays a clause keeps.
+    const logged = new Set<string>([
+      ...finderClauses.value,
+      ...finderClauses.combinator,
+      ...finderClauses.predicate,
+      "clone",
+      "delete",
+    ]);
+    for (const entry of classEffects()) {
+      if (entry.op !== "Finder") continue;
+      const name = (entry.target.prototype as object).constructor.name;
+      for (const member of Object.keys(entry.members))
+        if (logged.has(member)) expected.add(`${name}.${member}`);
+    }
+    for (const name of ["EdgeFinder", "FaceFinder", "CornerFinder"])
+      expected.add(`${name}.shouldKeep`);
     expect(installed).toEqual([...expected].sort());
 
     // Replacing the cache keeps the routing; removing it restores everything.
@@ -224,7 +245,7 @@ describe("I2 free functions off", () => {
     expect(seen[0].args[0]).toBe(argument);
     // The no-cache branch comes before any copy or request in the wrapper.
     const source = Function.prototype.toString.call(routed);
-    const off = source.indexOf("apply(this, arguments");
+    const off = source.indexOf("this, arguments");
     expect(off).toBeGreaterThan(0);
     for (const later of ["slice", "...", "_runOperation", "args"])
       if (source.includes(later))
