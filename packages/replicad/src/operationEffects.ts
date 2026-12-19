@@ -773,7 +773,7 @@ export const functionEffects: Readonly<Record<string, FunctionEffects>> =
         // Configuration and memory helpers.
         "getOC setOC getManifold setManifold loadFont getFont localGC GCWithScope GCWithObject ocScope withOcScope " +
         // The seam.
-        "setOperationCache getOperationCache bypassOperationCache elementOrdinals finderClauseLog isLibraryObject libraryVersion"
+        "setOperationCache getOperationCache bypassOperationCache elementOrdinals finderClauseLog releaseFinderClauseLog isLibraryObject libraryVersion"
     ),
   ]);
 })();

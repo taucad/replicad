@@ -16,7 +16,11 @@ import {
 import { Face, Shape3D, Wire } from "../shapes.js";
 import { ExtrudeUntilOptions, SketchInterface } from "./lib.js";
 import { _runStep, _stepWanted, _userCallback } from "../operationCacheHook";
-import { _libraryMade, _plainCopy } from "../libraryObjects";
+import {
+  _changedInPlace,
+  _libraryMade,
+  _plainCopy,
+} from "../libraryObjects";
 
 /**
  * A line drawing to be acted upon. It defines directions to be acted upon by
@@ -65,6 +69,7 @@ export default class Sketch implements SketchInterface {
     if (!newFace) this._baseFace = newFace;
     else this._baseFace = newFace.clone();
     if (previous && previous !== this._baseFace) previous.delete();
+    _changedInPlace(this);
   }
 
   delete(): void {
@@ -92,6 +97,7 @@ export default class Sketch implements SketchInterface {
     const previous = this._defaultOrigin;
     this._defaultOrigin = new Vector(newOrigin);
     previous?.delete();
+    _changedInPlace(this);
   }
 
   get defaultDirection(): Vector {
@@ -103,6 +109,7 @@ export default class Sketch implements SketchInterface {
     const previous = this._defaultDirection;
     this._defaultDirection = new Vector(newDirection);
     previous?.delete();
+    _changedInPlace(this);
   }
 
   /**

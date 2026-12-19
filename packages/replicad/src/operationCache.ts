@@ -96,6 +96,7 @@ const { getOwnPropertyDescriptor, getPrototypeOf } = Object;
 const { isArray } = Array;
 const weakMapGet = WeakMap.prototype.get;
 const weakMapSet = WeakMap.prototype.set;
+const weakMapDelete = WeakMap.prototype.delete;
 const setHas = Set.prototype.has;
 const setAdd = Set.prototype.add;
 const setDelete = Set.prototype.delete;
@@ -1071,6 +1072,20 @@ export const finderClauseLog = (
   const operation = _currentOperation();
   if (operation !== undefined) apply(weakMapSet, served, [record, operation]);
   return record.clauses;
+};
+
+/**
+ * @ignore Seam for an operation cache; user code has no use for it.
+ *
+ * Takes back a log {@link finderClauseLog} returned, for a call the cache
+ * then did not key (it runs the library as it is): the finder refreshes the
+ * arrays its clauses keep before it selects, as with no cache. Runs no user
+ * code.
+ */
+export const releaseFinderClauseLog = (finder: unknown): void => {
+  if (!isLibraryObject(finder) || !(finder instanceof Finder)) return;
+  const record = getLog(finder);
+  if (record) apply(weakMapDelete, served, [record]);
 };
 
 /**

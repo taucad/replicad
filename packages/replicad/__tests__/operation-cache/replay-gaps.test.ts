@@ -16,6 +16,7 @@ import {
   EdgeFinder,
   FaceFinder,
   finderClauseLog,
+  releaseFinderClauseLog,
   isLibraryObject,
   Plane,
   Vector,
@@ -469,6 +470,42 @@ describe("finder clause logs", () => {
     [early, once, inList, listed, read, filleted, box, ...edges].forEach(
       (value) => value.delete()
     );
+  });
+
+  test("a released log is not served: the selection reads the caller's array again", () => {
+    const box = makeBaseBox(30, 20, 10);
+    const edges = bypassOperationCache(() => box.edges);
+    let trapped = 0;
+    const watched = new Proxy(edges.slice(0, 2), {
+      getOwnPropertyDescriptor(target, key) {
+        trapped += 1;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    let trappedWhileSelecting = -1;
+    setOperationCache({
+      operation<T>(request: OperationRequest<T>): T {
+        if (request.op !== "Shape.fillet") return request.compute();
+        const { filter } = request.args[0] as { filter: unknown };
+        expect(finderClauseLog(filter)).toHaveLength(1);
+        // The cache does not key the call after all: it runs as with no cache.
+        releaseFinderClauseLog(filter);
+        trapped = 0;
+        const result = request.compute();
+        trappedWhileSelecting = trapped;
+        return result;
+      },
+      step: (request) => request.compute(),
+      elements: () => undefined,
+    });
+    // Clauses are logged while a cache is installed.
+    const read = new EdgeFinder().inList(watched);
+    const filleted = box.fillet({ filter: read, radius: 1, keep: true });
+    expect(trappedWhileSelecting).toBeGreaterThan(0);
+    // Releasing anything else is a no-op.
+    releaseFinderClauseLog({});
+    releaseFinderClauseLog(undefined);
+    [read, filleted, box, ...edges].forEach((value) => value.delete());
   });
 
   test("a served log holds only for the operation that read it (rev7 S2, T8)", () => {

@@ -65,7 +65,8 @@ function buildCornerFunction(
  * A copy of a point the pen keeps: a pen never holds the caller's array, so
  * writing to that array after the call does not move the pen.
  */
-const keptPoint = ([x, y]: Point2D): Point2D => [x, y];
+/** A copy of `point`, read by index as upstream reads it (no iterator). */
+const keptPoint = (point: Point2D): Point2D => [point[0], point[1]];
 
 export class BaseSketcher2d {
   protected pointer: Point2D;

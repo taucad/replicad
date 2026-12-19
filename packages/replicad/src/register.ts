@@ -1,6 +1,6 @@
 import { getOC } from "./oclib";
 import type { OpenCascadeInstance } from "replicad-opencascadejs";
-import { _libraryMade } from "./libraryObjects";
+import { _changedInPlace, _libraryMade } from "./libraryObjects";
 
 export interface Deletable {
   delete: () => void;
@@ -78,6 +78,7 @@ export class WrappingObj<Type extends Deletable> {
       deletetableRegistry.register(this, newWrapped, newWrapped);
     }
     this._wrapped = newWrapped;
+    _changedInPlace(this);
   }
 
   delete(): void {

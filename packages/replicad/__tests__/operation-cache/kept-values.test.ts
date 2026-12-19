@@ -8,6 +8,9 @@
  * (`libraryVersion`), so a cache can tell an object it named from one that
  * was changed since.
  */
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 import {
   BoundingBox,
@@ -21,6 +24,7 @@ import {
   drawCircle,
   libraryVersion,
   makeBaseBox,
+  makeCylinder,
   sketchRectangle,
   type Sketch,
 } from "../../src/index";
@@ -52,6 +56,11 @@ describe("values a pen keeps", () => {
     expect(drawing.blueprint.firstPoint).toEqual([0, 0]);
     expect(drawing.blueprint.curves[0].lastPoint).toEqual([20, 0]);
     drawing.delete();
+  });
+
+  test("a pen reads a point by index, as upstream does", () => {
+    const pen = draw({ 0: 1, 1: 2 } as unknown as [number, number]);
+    expect(pen.penPosition).toEqual([1, 2]);
   });
 
   test("penPosition hands back a copy", () => {
@@ -189,5 +198,112 @@ describe("changes in place", () => {
     expect(libraryVersion(new Transformation())).toBe(0);
     expect(libraryVersion([1, 2])).toBe(0);
     expect(libraryVersion(null)).toBe(0);
+  });
+});
+
+describe("routed setters", () => {
+  /** Calls each routed setter on a fresh receiver: `[receiver, change]`. */
+  const setters: Record<string, () => [object, () => void]> = {
+    "WrappingObj.set:wrapped": () => {
+      const box = makeBaseBox(1, 1, 1);
+      return [box, () => (box.wrapped = makeBaseBox(2, 2, 2).wrapped)];
+    },
+    "Sketch.set:baseFace": () => {
+      const sketch = sketchRectangle(10, 10) as Sketch;
+      return [
+        sketch,
+        () => (sketch.baseFace = makeCylinder(20, 30).faces[0]),
+      ];
+    },
+    "Sketch.set:defaultOrigin": () => {
+      const sketch = sketchRectangle(10, 10) as Sketch;
+      return [sketch, () => (sketch.defaultOrigin = [1, 0, 0])];
+    },
+    "Sketch.set:defaultDirection": () => {
+      const sketch = sketchRectangle(10, 10) as Sketch;
+      return [sketch, () => (sketch.defaultDirection = [0, 0, -1])];
+    },
+  };
+
+  test("every setter of a routed class is listed", () => {
+    const routed = classEffects().flatMap((definition) =>
+      definition.routed
+        ? Object.entries(definition.members)
+            .filter(
+              ([member, effect]) =>
+                effect === "mutates" && member.startsWith("set:")
+            )
+            .map(([member]) => `${definition.target.name}.${member}`)
+        : []
+    );
+    expect(routed.sort()).toEqual(Object.keys(setters).sort());
+  });
+
+  // A field that goes from `null` to a library object (`baseFace`) looks like
+  // a lazy fill to a cache that compares fields; the count tells them apart.
+  test.each(Object.keys(setters))("%s counts the change", (name) => {
+    const [value, change] = setters[name]();
+    const before = libraryVersion(value);
+    change();
+    expect(libraryVersion(value)).toBeGreaterThan(before);
+  });
+});
+
+describe("in-place kernel changes in the source", () => {
+  /**
+   * Calls on a held kernel value that change it in place. A copying variant
+   * (`Reversed`, `Transformed`) returns a new value and is not matched.
+   */
+  const inPlace =
+    /\bthis(?:\.[\w$]+)*\.(?:wrapped|innerCurve|_wrapped)\.(Set\w*|Add\w*|Reverse|Transform|Mirror|Scale|Translate|Rotate|Invert|Multiply|Normalize|Update|Enlarge|Perform|Load\w*|Init\w*|Build|Nullify|Clear|Append|Remove\w*)\(/;
+  /** The first line of a class member, at class-body indentation. */
+  const memberStart =
+    /^ {2}(?:(?:static|async|get|set|protected|private|public|override)\s+)*[\w$]+\s*[<(]/;
+  /**
+   * Members that change a kernel value in place without counting it, and
+   * why that is safe.
+   */
+  const exempt: Record<string, string> = {
+    // A constructor changes the value it is making.
+    "measureShape.ts constructor": "fresh value",
+    // Both load every input they read before `Perform`, so no state outlives
+    // the call: the result depends on the arguments (and the query's shape).
+    "measureShape.ts distanceBetween": "loads all inputs per call",
+    "measureShape.ts distanceTo": "loads all inputs per call",
+  };
+  const sources = (directory: string): string[] =>
+    readdirSync(directory, { withFileTypes: true }).flatMap((entry) =>
+      entry.isDirectory()
+        ? sources(join(directory, entry.name))
+        : entry.name.endsWith(".ts")
+        ? [join(directory, entry.name)]
+        : []
+    );
+
+  test("every member that changes its kernel value in place counts it", () => {
+    const root = fileURLToPath(new URL("../../src", import.meta.url));
+    const found: string[] = [];
+    const uncounted: string[] = [];
+    for (const file of sources(root)) {
+      const lines = readFileSync(file, "utf8").split("\n");
+      lines.forEach((line, index) => {
+        if (!inPlace.test(line)) return;
+        let start = index;
+        while (start >= 0 && !memberStart.test(lines[start])) start -= 1;
+        let end = index;
+        while (end < lines.length && !/^ {2}}/.test(lines[end])) end += 1;
+        const name = `${file.slice(root.length + 1)} ${
+          /[\w$]+(?=\s*[<(])/.exec(lines[start] ?? "")?.[0] ?? "?"
+        }`;
+        found.push(name);
+        const body = lines.slice(start, end + 1).join("\n");
+        if (!body.includes("_changedInPlace(") && !(name in exempt))
+          uncounted.push(`${name} (line ${index + 1})`);
+      });
+    }
+    // The scan finds what it is meant to find (Transformation, BoundingBox,
+    // Curve2D, ProjectionCamera members).
+    expect(new Set(found).size).toBeGreaterThanOrEqual(14);
+    expect(uncounted).toEqual([]);
   });
 });
