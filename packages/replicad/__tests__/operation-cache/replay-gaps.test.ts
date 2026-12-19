@@ -11,10 +11,12 @@ import {
   bypassOperationCache,
   CompoundSketch,
   Drawing,
+  draw,
   drawParametricFunction,
   EdgeFinder,
   FaceFinder,
   finderClauseLog,
+  isLibraryObject,
   Plane,
   Vector,
   makeBaseBox,
@@ -22,6 +24,7 @@ import {
   assembleWire,
   setOperationCache,
   Sketch,
+  sketchCircle,
   sketchRectangle,
   type AnyShape,
   type OperationCache,
@@ -725,6 +728,25 @@ describe("finder clause logs", () => {
 });
 
 describe("parametric functions", () => {
+  test("sweepSketch keys its step on a copy of its configuration, which the sweep uses", () => {
+    const { cache, steps } = recordingCache();
+    setOperationCache(cache);
+    const path = draw().vLine(10).done().sketchOnPlane("XZ") as Sketch;
+    const config = { frenet: true };
+    const swept = path.sweepSketch(
+      (plane: Plane) => sketchCircle(1, { plane }) as Sketch,
+      config
+    );
+    setOperationCache(undefined);
+    const step = steps.find(({ op }) => op === "Sketch.sweepSketch");
+    expect(isLibraryObject(step?.values)).toBe(true);
+    // A library copy with the same values: what the key reads is what the
+    // sweep reads, and the caller's object is never read again.
+    expect(step?.values?.[1]).toEqual(config);
+    expect(step?.values?.[1]).not.toBe(config);
+    expect(isLibraryObject(step?.values?.[1])).toBe(true);
+    swept.delete();
+  });
   test("drawParametricFunction keys its kernel step on the sampled points", () => {
     const { cache, steps } = recordingCache();
     setOperationCache(cache);
