@@ -254,7 +254,7 @@ inline void ReplicadMeshWirelessFaces(
   const Handle(ReplicadUserBreakIndicator)& indicator = Handle(ReplicadUserBreakIndicator)()
 ) {
   for (TopExp_Explorer explorer(shape, TopAbs_FACE); explorer.More(); explorer.Next()) {
-    if (!indicator.IsNull() && indicator->WasBroken()) return;
+    if (!indicator.IsNull() && (indicator->WasBroken() || indicator->UserBreak())) return;
     const TopoDS_Face& face = TopoDS::Face(explorer.Current());
     if (TopExp_Explorer(face, TopAbs_WIRE).More()) continue;
     TopLoc_Location location;

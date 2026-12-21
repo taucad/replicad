@@ -43,17 +43,17 @@
 //       over the 1e-3 mm ceiling is refined once by a fixed factor of 4. A
 //       mapped trim still over it makes its face fitted in the kernel's
 //       parameter; a kernel pcurve approximation still over it is recorded
-//       here as it is. Loop conformance's edits count too: a chord's
-//       distance from the trims it replaced, a bridge's and an end move's 3D
-//       distance, and the extent of a loop dropped within the kernel's
-//       tolerance
+//       here as it is, with a diagnostics line. Loop conformance's resolution
+//       edits count too: a chord's distance from the trims it replaced and an
+//       end move's 3D distance. Kernel closures do not (word 15)
 //     7 tolerance.surfaceFit (mm): largest error of a fitted record, 0 when none
 //     8 internal or external edges skipped   9 slit edges skipped
 //     10 wires skipped                      11 loops kept in explorer order
 //     12 loops dropped on untrimmed faces
 //     13 trims below V5's join tolerance, dropped (a run of them replaced
 //        by chords)                         14 gaps between trims closed
-//     15 reserved (0)
+//     15 largest 3D deviation (mm) of a kernel closure, 0 when none: a bridge
+//        over a gap, or a loop dropped, within the kernel's own tolerance
 //   sections, each starting 8-byte aligned, in this order:
 //     0 faces       u32 words, 16 a face (§ 5.1), words 11 to 15 zero
 //     1 surfaces    u32 words, records of § 6 (kinds 0 to 4 and 7)
@@ -82,7 +82,8 @@
 //                   2 a loop is incomplete (an edge's pcurve failed, or a gap
 //                   between trims is above the kernel's tolerance); 3 a loop
 //                   is missing (every pcurve of a wire failed, or the loop is
-//                   below V5's resolution in (u, v) but not in 3D);
+//                   below V5's resolution in (u, v), or loses its enclosed
+//                   area to it, but is above the kernel's tolerance in 3D);
 //                   bits 16..31 the kernel's surface class (GeomAbs_SurfaceType)
 //
 // Faces are walked in `TopExp_Explorer(FACE)` order and edges in the order of
@@ -216,6 +217,7 @@ constexpr int kTrimRefinement = 4;     // the one fixed step when a trim's error
 constexpr int kTrimSamples = 15;       // interior samples a piece at which a trim's error is measured
 constexpr double kTrimCeilingMm = 1e-3;  // trim error above which the piece count is refined once
 constexpr int kMaxDegree = 13;         // face-table-v1.md § 6: Bezier degree at most 13 a direction
+constexpr double kLoopAreaKept = 0.1;  // share of a loop's (u, v) area below which conformance has collapsed it
 constexpr double kExactTolerance = 1e-6;
 // faceInfo (section 16), one u32 a face (PA-1 questions 3 and 5):
 //   bits 0..3   parameter map: bit 0 u, bit 1 v is the writer's patch-linear
@@ -228,7 +230,7 @@ constexpr uint32_t kMapU = 1;
 constexpr uint32_t kMapV = 2;
 constexpr uint32_t kFailNoRecord = 1;     // neither exact nor fittable (a placeholder identity plane), or unbounded
 constexpr uint32_t kFailTrimDropped = 2;  // a loop is incomplete: a pcurve failed, or a gap the kernel does not allow
-constexpr uint32_t kFailWireDropped = 3;  // a loop is missing: every pcurve failed, or it is real in 3D but below V5
+constexpr uint32_t kFailWireDropped = 3;  // a loop is missing: every pcurve failed, or it is real in 3D but lost to V5
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
@@ -322,7 +324,8 @@ struct Stats {
   uint32_t leftHandedFrames = 0;
   uint32_t exactRevolutions = 0;
   uint32_t exactExtrusions = 0;
-  double trimApproximationMm = 0;
+  double trimApproximationMm = 0;  // conversions and resolution edits (f64 word 6)
+  double kernelClosureMm = 0;      // bridges and loops dropped within the kernel's tolerance (f64 word 15)
   double surfaceFitMm = 0;
   double skippedInternalEdges = 0;
   double skippedSlitEdges = 0;
@@ -1023,12 +1026,22 @@ inline int hermitePieces(const std::function<Point2(double)>& p, int basePieces,
   return pieces;
 }
 
+// A length for a diagnostics line: six significant digits, so a tolerance
+// of 2e-7 mm does not print as 0.
+inline std::string formatMm(double value) {
+  char text[32];
+  std::snprintf(text, sizeof(text), "%.6g", value);
+  return text;
+}
+
 // The edge's pcurve on the face, directed as the edge is used in the face, in
 // the kernel's (u, v). Lines, circles, ellipses and Beziers or B-splines of
 // degree at most 3 are exact; anything else is approximated by cubic pieces,
-// kSpanPieces a knot span.
+// kSpanPieces a knot span. An approximation still above the ceiling after its
+// refinement is admitted, with a diagnostics line that names `where`.
 inline std::vector<TrimCurve> readPcurve(const TopoDS_Edge& edge, const TopoDS_Face& face,
-                                         const BRepAdaptor_Surface& surface, bool& approximated, Stats& stats) {
+                                         const BRepAdaptor_Surface& surface, bool& approximated, Stats& stats,
+                                         const std::string& where) {
   double first = 0, last = 0;
   Handle(Geom2d_Curve) pcurve = BRep_Tool::CurveOnSurface(edge, face, first, last);
   if (pcurve.IsNull()) throw NoExactPath("edge has no pcurve on the face");
@@ -1098,6 +1111,9 @@ inline std::vector<TrimCurve> readPcurve(const TopoDS_Edge& edge, const TopoDS_F
       curves, worst);
     stats.approximatedCurves += static_cast<uint32_t>(pieces);
     stats.trimApproximationMm = std::max(stats.trimApproximationMm, worst);
+    if (worst > kTrimCeilingMm)
+      stats.failures.push_back(where + " pcurve: approximated within " + formatMm(worst) +
+                               " mm, above the 1e-3 mm ceiling after refinement");
     approximated = true;
   }
   if (edge.Orientation() == TopAbs_REVERSED) {
@@ -1248,18 +1264,33 @@ inline double f32Ulp(double x) {
          static_cast<double>(single);
 }
 
-// A length for a diagnostics line: six significant digits, so a tolerance
-// of 2e-7 mm does not print as 0.
-inline std::string formatMm(double value) {
-  char text[32];
-  std::snprintf(text, sizeof(text), "%.6g", value);
-  return text;
+// Twice the signed area a loop encloses in (u, v), gaps between its curves
+// closed by straight lines: a shoelace sum over 16 points a curve, relative to
+// the loop's first point so a loop far from the origin loses no digits.
+// `boxArea` is the area of those points' box.
+inline double loopArea2(const std::vector<TrimCurve>& curves, double& boxArea) {
+  const Point2 origin = trimPoint(curves.front(), 0);
+  double low[2] = {0, 0}, high[2] = {0, 0}, sum = 0;
+  Point2 last{0, 0};
+  for (const TrimCurve& curve : curves)
+    for (int i = 0; i <= 16; i++) {
+      const Point2 p = trimPoint(curve, i / 16.0);
+      const Point2 q{p[0] - origin[0], p[1] - origin[1]};
+      sum += last[0] * q[1] - q[0] * last[1];
+      last = q;
+      for (int d = 0; d < 2; d++) {
+        low[d] = std::min(low[d], q[d]);
+        high[d] = std::max(high[d], q[d]);
+      }
+    }
+  boxArea = (high[0] - low[0]) * (high[1] - low[1]);
+  return sum;
 }
 
 enum class LoopOutcome {
   kKept,     // written (conformed to V5)
   kDropped,  // below the contract's resolution and within the kernel's 3D tolerance: dropped, recorded
-  kRefused   // below the contract's resolution in (u, v) but not in 3D: the face is fatal
+  kRefused   // lost to the contract's resolution in (u, v) but real in 3D: the face is fatal
 };
 
 // One trim loop made to meet face-table-v1.md § 14 rule V5 in the face's
@@ -1270,50 +1301,67 @@ enum class LoopOutcome {
 // pcurves of two edges meet only within their shared vertex's tolerance.
 //
 // Every threshold carries an f32 margin m = max(1e-3 tol, 2 ulp_f32 of the
-// largest coordinate of the face box) a direction, so rounding the written
-// words cannot turn a kept curve or a chord degenerate, nor open a join.
+// largest coordinate of the face box and the loop's poles; 3 ulp when a trim
+// is rational, whose ends are read as quotients) a direction, so rounding the
+// written words cannot turn a kept curve or a chord degenerate, nor open a join.
 //   - Degenerate curves (box within tol + m) are dropped. A run of them is
 //     replaced by chords, each emitted once it spans more than tol + m; the
 //     chords' largest distance from the dropped curves on the surface goes to
 //     `trimApproximationMm`.
 //   - Every gap above tol + m, before a kept curve or a dropped one, is a
-//     bridge. It is allowed only when it spans at most half a period in a
-//     closed direction, and every sampled point of the line is within the 3D
-//     tolerance the kernel allows there (twice the largest of the shared
-//     vertex's and the two edges' tolerances) of the previous end on the
-//     surface. A refused bridge leaves the loop open and sets `open`, which
-//     makes the face fatal; a diagnostics line gives the distances.
+//     bridge. It is allowed only when every sampled point of the line is
+//     within the 3D tolerance the kernel allows there (twice the largest of
+//     the shared vertex's and the two edges' tolerances) of the previous end
+//     on the surface, and it spans at most half a period in a closed
+//     direction, unless the whole line is one 3D point (a pole). A refused
+//     bridge leaves the loop open and sets `open`, which makes the face
+//     fatal; a diagnostics line gives the distances.
 //   - A gap above min(tol / 2, tol - m) and at most tol + m is closed by
 //     moving the next curve's start (or the previous curve's end, when the
 //     next is an arc) onto the previous end, so f32 rounding cannot open it.
-//   - A bridge's 3D distance and an end move's 3D distance are trim edits:
-//     they go to `trimApproximationMm` and flag the face `approximatedTrims`,
-//     like a chord.
+//   - A chord and an end move are resolution edits: their 3D distance goes to
+//     `trimApproximationMm`. A bridge is a kernel closure: its 3D distance
+//     goes to `kernelClosureMm`. Both flag the face `approximatedTrims`.
+//   - Resolution edits have no ceiling in mm (V5's tolerance bounds them), but
+//     they may not lose the loop. A loop left with less than kLoopAreaKept of
+//     the (u, v) area it enclosed (a small hole written as a chord out and
+//     back, a narrow slot whose sides an end move joins) is a sliver that
+//     even-odd containment does not see: it is refused when the edits moved
+//     it by more than the kernel's tolerance in 3D.
 // Curves and gaps already within the rule are left as they are, so a loop
 // that met V5 is written unchanged. A loop with nothing above tol + m is
 // measured in 3D: within the kernel's tolerance it is dropped and recorded
-// (diagnostics line, `approximatedTrims`, its extent in word 6); otherwise
-// it is refused.
+// (diagnostics line, `approximatedTrims`, its extent in `kernelClosureMm`);
+// otherwise it is refused.
 inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector<int>& edgeOf,
                                const std::vector<TopoDS_Edge>& loopEdges, const BRepAdaptor_Surface& surface,
                                const UVMap& map, const double box[4], const double tol[2], bool& approximated,
                                bool& open, Stats& stats, const std::string& where) {
+  const size_t n = curves.size();
+  std::vector<std::array<double, 4>> curveBoxes(
+      n, std::array<double, 4>{INFINITY, -INFINITY, INFINITY, -INFINITY});
+  std::array<double, 4> written{box[0], box[1], box[2], box[3]};
+  double ulps = 2;
+  for (size_t i = 0; i < n; i++) {
+    extendCurveBox(curveBoxes[i], curves[i]);
+    extendBox(written, curveBoxes[i][0], curveBoxes[i][2]);
+    extendBox(written, curveBoxes[i][1], curveBoxes[i][3]);
+    if (curves[i].type == kCurveBezier && curves[i].rational) ulps = 3;
+  }
   double margin[2], degenerateAt[2], keepAt[2];
   for (int d = 0; d < 2; d++) {
-    const double reach = std::max(std::fabs(box[2 * d]), std::fabs(box[2 * d + 1]));
-    margin[d] = std::max(tol[d] * 1e-3, std::isfinite(reach) ? 2 * f32Ulp(reach) : 0.0);
+    const double reach = std::max(std::fabs(written[2 * d]), std::fabs(written[2 * d + 1]));
+    margin[d] = std::max(tol[d] * 1e-3, std::isfinite(reach) ? ulps * f32Ulp(reach) : 0.0);
     degenerateAt[d] = tol[d] + margin[d];
     keepAt[d] = std::max(0.0, std::min(tol[d] * 0.5, tol[d] - margin[d]));
   }
   auto exceeds = [](const Point2& a, const Point2& b, const double by[2]) {
     return std::fabs(b[0] - a[0]) > by[0] || std::fabs(b[1] - a[1]) > by[1];
   };
-  const size_t n = curves.size();
   std::vector<bool> degenerate(n);
   size_t firstKept = n;
   for (size_t i = 0; i < n; i++) {
-    std::array<double, 4> curveBox{INFINITY, -INFINITY, INFINITY, -INFINITY};
-    extendCurveBox(curveBox, curves[i]);
+    const std::array<double, 4>& curveBox = curveBoxes[i];
     degenerate[i] = curveBox[1] - curveBox[0] <= degenerateAt[0] && curveBox[3] - curveBox[2] <= degenerateAt[1];
     if (!degenerate[i] && firstKept == n) firstKept = i;
   }
@@ -1344,13 +1392,35 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
     if (!vertex.IsNull()) allowed = std::max(allowed, BRep_Tool::Tolerance(vertex));
     return allowed;
   };
+  // The largest 3D tolerance of the loop's edges and vertices.
+  auto loopTolerance = [&]() {
+    double kernel = 0;
+    for (size_t e = 0; e < loopEdges.size(); e++)
+      kernel = std::max(kernel, kernelTolerance(static_cast<int>(e), static_cast<int>(e)));
+    return kernel;
+  };
   // Whether a line from `from` (the kernel's end of a trim of `lastEdge`) to
   // `to` (the start of a trim of `nextEdge`) may close the gap between them,
   // and its 3D distance from `from` (the edit it makes) in `deviation`.
   auto bridge = [&](const Point2& from, const Point2& to, int lastEdge, int nextEdge, double& deviation) {
+    // Every point of the line within the kernel's tolerance of `from` on the
+    // surface. Sampling the line, not only its ends, keeps a jump across a
+    // seam or a period, whose ends coincide in 3D, open. Applied within one
+    // edge too, so a single-edge loop that does not close stays open.
+    const double allowed = 2 * kernelTolerance(lastEdge, nextEdge) + 1e-7;
+    const Vec3 start = onSurface(from);
+    double gap = 0;
+    for (int i = 1; i <= kTrimSamples + 1; i++) {
+      const double s = static_cast<double>(i) / (kTrimSamples + 1);
+      const Point2 p{from[0] + (to[0] - from[0]) * s, from[1] + (to[1] - from[1]) * s};
+      gap = std::max(gap, vlen(vsub(onSurface(p), start)));
+    }
+    deviation = gap;
     // A jump over half a period or more is never a gap (N1): on a small
-    // closed surface with a large tolerance, the 3D test alone passes it.
-    for (int d = 0; d < 2; d++) {
+    // closed surface with a large tolerance, the 3D test alone passes it. A
+    // line that is one point in 3D runs along a pole instead (a wire without
+    // its degenerated edge), where any span is right.
+    for (int d = 0; d < 2 && gap > Precision::Confusion(); d++) {
       const bool periodic = d == 0 ? surface.IsUPeriodic() : surface.IsVPeriodic();
       const bool closed = d == 0 ? surface.IsUClosed() : surface.IsVClosed();
       if (!periodic && !closed) continue;
@@ -1363,18 +1433,6 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
         return false;
       }
     }
-    // Every point of the line within the kernel's tolerance of `from` on the
-    // surface. Sampling the line, not only its ends, keeps a jump across a
-    // seam or a period, whose ends coincide in 3D, open. Applied within one
-    // edge too, so a single-edge loop that does not close stays open.
-    const double allowed = 2 * kernelTolerance(lastEdge, nextEdge) + 1e-7;
-    const Vec3 start = onSurface(from);
-    double gap = 0;
-    for (double s : {0.25, 0.5, 0.75, 1.0}) {
-      const Point2 p{from[0] + (to[0] - from[0]) * s, from[1] + (to[1] - from[1]) * s};
-      gap = std::max(gap, vlen(vsub(onSurface(p), start)));
-    }
-    deviation = gap;
     if (gap > allowed) {
       stats.failures.push_back(where + ": trims " + formatMm(gap) + " mm apart, above the tolerance " +
                                formatMm(allowed) + " mm there; loop left open");
@@ -1389,11 +1447,16 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
   std::vector<int> outEdge;
   Point2 anchor = curveStart(curves[start]);
   std::vector<const TrimCurve*> run;  // dropped curves since the anchor
-  double editError = 0;               // chords, bridges and end moves (S4)
+  double editError = 0;               // resolution edits: chords and end moves (word 6)
+  double closureError = 0;            // kernel closures: bridges (word 15)
   bool edited = false;
   auto edit = [&](double mm) {
     edited = true;
     editError = std::max(editError, mm);
+  };
+  auto closure = [&](double mm) {
+    edited = true;
+    closureError = std::max(closureError, mm);
   };
   // The dropped curves since the anchor are now stood in for by the segment
   // from the anchor to `to`: their distance from it is the approximation.
@@ -1445,7 +1508,7 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
     // A run within one edge is bridged by its chord, not a gap.
     if (lastEdge != nextEdge || run.empty()) {
       stats.loopGapsClosed++;
-      edit(deviation);
+      closure(deviation);
     }
     emitChord(next, nextEdge);
   };
@@ -1463,7 +1526,7 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
         double deviation = 0;
         if (bridge(lastEnd, first, lastEdge, edgeOf[i], deviation)) {
           stats.loopGapsClosed++;
-          edit(deviation);
+          closure(deviation);
         } else {
           // Left open: what is pending ends at `lastEnd`, the rest starts at
           // `first`. The face is fatal through `open` either way.
@@ -1504,13 +1567,11 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
         }
       }
     const double extent = vlen({high[0] - low[0], high[1] - low[1], high[2] - low[2]});
-    double kernel = 0;
-    for (size_t e = 0; e < loopEdges.size(); e++)
-      kernel = std::max(kernel, kernelTolerance(static_cast<int>(e), static_cast<int>(e)));
+    const double kernel = loopTolerance();
     curves.clear();
     if (extent <= kernel) {
       approximated = true;
-      stats.trimApproximationMm = std::max(stats.trimApproximationMm, extent);
+      stats.kernelClosureMm = std::max(stats.kernelClosureMm, extent);
       stats.failures.push_back(where + ": every trim below the join tolerance and the loop " + formatMm(extent) +
                                " mm across, within the kernel's tolerance " + formatMm(kernel) +
                                " mm; loop dropped");
@@ -1523,7 +1584,26 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
   // The closing gap, back to the first written curve.
   closeGap(&out.front(), lastEnd, lastEdge, outEdge.front());
   if (dropped || edited) approximated = true;
+  // V5's resolution may simplify a loop, never lose it. The noise floor keeps
+  // a kernel loop that enclosed nothing to begin with out of the comparison.
+  if (!open && (dropped || edited)) {
+    double sourceBox = 0, writtenBox = 0;
+    const double source = loopArea2(curves, sourceBox);
+    const double kept = loopArea2(out, writtenBox) * (source < 0 ? -1 : 1);
+    if (std::fabs(source) > 1e-9 * sourceBox && kept < kLoopAreaKept * std::fabs(source)) {
+      const double kernel = loopTolerance();
+      const bool lost = editError > kernel;
+      stats.failures.push_back(where + ": the join tolerance collapses the loop to a sliver, " + formatMm(editError) +
+                               " mm from its trims, " + (lost ? "above" : "within") + " the kernel's tolerance " +
+                               formatMm(kernel) + " mm" + (lost ? "; face refused" : ""));
+      if (lost) {
+        curves.clear();
+        return LoopOutcome::kRefused;
+      }
+    }
+  }
   stats.trimApproximationMm = std::max(stats.trimApproximationMm, editError);
+  stats.kernelClosureMm = std::max(stats.kernelClosureMm, closureError);
   curves = std::move(out);
   return LoopOutcome::kKept;
 }
@@ -1679,7 +1759,8 @@ inline void extractPart(const TopoDS_Shape& shape, double linearTolerance, doubl
         for (size_t e = 0; e < loopEdges.size(); e++) {
           const TopoDS_Edge& edge = loopEdges[e];
           try {
-            std::vector<TrimCurve> piece = readPcurve(edge, face, adaptor, approximated, stats);
+            std::vector<TrimCurve> piece = readPcurve(edge, face, adaptor, approximated, stats,
+                                                      "face " + std::to_string(ordinal));
             if (map.mapped()) {
               for (const TrimCurve& curve : piece) mapTrim(curve, map, adaptor, curves, approximated, stats);
             } else {
@@ -1710,7 +1791,8 @@ inline void extractPart(const TopoDS_Shape& shape, double linearTolerance, doubl
                         "face " + std::to_string(ordinal) + " loop " + std::to_string(loopCount));
         // A gap the kernel does not allow leaves the loop open (a boundary
         // with a hole in it); a loop that is real in 3D but below the
-        // contract's resolution would be lost. Neither is drawn (I7).
+        // contract's resolution, or collapsed by it, would be lost. Neither
+        // is drawn (I7).
         if (open) failure = std::max(failure, kFailTrimDropped);
         if (outcome == LoopOutcome::kRefused) failure = std::max(failure, kFailWireDropped);
         if (outcome != LoopOutcome::kKept) continue;
@@ -1975,6 +2057,7 @@ inline ReplicadFaceTableData ReplicadExtractFaceTable(
   reals[12] = table.stats.untrimmedLoopsDropped;
   reals[13] = table.stats.degenerateTrimsDropped;
   reals[14] = table.stats.loopGapsClosed;
+  reals[15] = table.stats.kernelClosureMm;
   std::memcpy(result.bytesPtr_ + 256, reals, sizeof(reals));
 
   for (uint32_t i = 0; i < kSectionWords; i++) {

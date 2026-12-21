@@ -112,6 +112,7 @@ const readPart = (oc, result) => {
     conformance: {
       degenerateTrimsDropped: view.getFloat64(256 + 13 * 8, true),
       loopGapsClosed: view.getFloat64(256 + 14 * 8, true),
+      kernelClosure: view.getFloat64(256 + 15 * 8, true),
     },
     faces: new Uint32Array(section(0)),
     surfaces: new Uint32Array(section(1)),
@@ -629,6 +630,7 @@ for (const runtime of runtimes) {
           0.06 * Math.SQRT2,
           9
         );
+        expect(part.conformance.kernelClosure).toBe(0);
         expectRecordsPerFace(part);
       } finally {
         shape.delete();
@@ -644,21 +646,26 @@ for (const runtime of runtimes) {
   variantTest(
     "trims of two edges that meet within their vertex tolerance are joined",
     async (oc) => {
-      for (const name of [
-        "card-holder-face-gap",
-        "wedge-door-stopper-torus-gap",
+      for (const [name, closure, resolution] of [
+        ["card-holder-face-gap", 0.09, 1e-3],
+        ["wedge-door-stopper-torus-gap", 0, 1e-3],
       ]) {
         const shape = readFixture(oc, name);
         try {
           const part = extract(oc, shape);
           expect(part.counts.faces, name).toBe(1);
           expect(part.conformance.loopGapsClosed, name).toBeGreaterThan(0);
-          // A bridge edits the trim: the face is flagged and its 3D
-          // distance recorded, bounded by twice the kernel's tolerance.
+          // A bridge edits the trim: the face is flagged. It is a kernel
+          // closure, so its 3D distance goes to word 15, not to word 6.
           expect(part.faces[4] & FLAG.approximatedTrims, name).toBe(
             FLAG.approximatedTrims
           );
-          expect(part.tolerance.trimApproximation, name).toBeGreaterThan(0);
+          expect(part.conformance.kernelClosure, name).toBeGreaterThan(
+            closure
+          );
+          expect(part.tolerance.trimApproximation, name).toBeLessThan(
+            resolution
+          );
           expectRecordsPerFace(part);
         } finally {
           shape.delete();
@@ -1161,8 +1168,9 @@ for (const runtime of runtimes) {
             expect(part.faces[4] & FLAG.approximatedTrims, label).toBe(
               FLAG.approximatedTrims
             );
-            expect(part.tolerance.trimApproximation, label).toBeGreaterThan(0);
-            expect(part.tolerance.trimApproximation, label).toBeLessThanOrEqual(1e-7);
+            expect(part.conformance.kernelClosure, label).toBeGreaterThan(0);
+            expect(part.conformance.kernelClosure, label).toBeLessThanOrEqual(1e-7);
+            expect(part.tolerance.trimApproximation, label).toBe(0);
             expect(part.diagnostics, label).toMatch(/loop dropped/);
           }
         } finally {
@@ -1237,6 +1245,221 @@ for (const runtime of runtimes) {
       plane.delete();
     }
   });
+
+  // A 1000 mm square plate (join tolerance 0.1 mm) with one hole wire.
+  const plateWithHole = (oc, hole) => {
+    const outer = polygonWire(oc, [
+      [0, 0],
+      [1000, 0],
+      [1000, 1000],
+      [0, 1000],
+    ]);
+    const maker = new oc.BRepBuilderAPI_MakeFace(outer, true);
+    hole.Reverse();
+    maker.Add(hole);
+    const face = maker.Face();
+    maker.delete();
+    outer.delete();
+    hole.delete();
+    return face;
+  };
+
+  // A hole a little above the join tolerance, split into arcs that are all
+  // below it, was written as a chord out and the same chord back: a sliver
+  // with no area, so the hole vanished while a smaller one was refused. It is
+  // refused too. A hole that keeps an area is an ordinary resolution edit.
+  variantTest(
+    "a hole that would collapse to a sliver refuses its face",
+    async (oc) => {
+      const refused = { loops: 1, cause: CAUSE.wireDropped };
+      for (const [arcs, diameter, expected] of [
+        [4, 0.08, refused],
+        [4, 0.12, refused],
+        [4, 0.18, refused],
+        [8, 0.12, refused],
+        [8, 0.18, { loops: 2, cause: 0, holeCurves: 4 }],
+        [4, 0.3, { loops: 2, cause: 0, holeCurves: 4 }],
+      ]) {
+        const axis = new oc.gp_Ax2(
+          new oc.gp_Pnt(500, 500, 0),
+          new oc.gp_Dir(0, 0, 1)
+        );
+        const circle = new oc.gp_Circ(axis, diameter / 2);
+        const maker = new oc.BRepBuilderAPI_MakeWire();
+        for (let k = 0; k < arcs; k++)
+          maker.Add(
+            new oc.BRepBuilderAPI_MakeEdge(
+              circle,
+              (2 * Math.PI * k) / arcs,
+              (2 * Math.PI * (k + 1)) / arcs
+            ).Edge()
+          );
+        const face = plateWithHole(oc, maker.Wire());
+        try {
+          const part = extract(oc, face);
+          const label = `${arcs} arcs, diameter ${diameter}`;
+          expect(infoCause(part.faceInfo[0]), label).toBe(expected.cause);
+          expect(part.counts.loops, label).toBe(expected.loops);
+          if (expected.cause) {
+            expect(part.stats.failedFaces, label).toBe(1);
+            expect(part.diagnostics, label).toMatch(/face refused/);
+          } else {
+            expect(part.counts.curves, label).toBe(4 + expected.holeCurves);
+            expectRecordsPerFace(part);
+          }
+        } finally {
+          face.delete();
+          circle.delete();
+          axis.delete();
+          maker.delete();
+        }
+      }
+    }
+  );
+
+  // The same loss through an end move: a slot narrower than the join
+  // tolerance, whose short ends are dropped. Moving one long side's start
+  // onto the other's end folds the slot onto itself.
+  variantTest(
+    "a slot whose sides an end move would join refuses its face",
+    async (oc) => {
+      for (const [width, cause] of [
+        [0.04, 0], // the gaps stay within the join tolerance: written as it is
+        [0.08, CAUSE.wireDropped],
+        [0.2, 0],
+      ]) {
+        const face = plateWithHole(
+          oc,
+          polygonWire(oc, [
+            [450, 500],
+            [550, 500],
+            [550, 500 + width],
+            [450, 500 + width],
+          ])
+        );
+        try {
+          const part = extract(oc, face);
+          const label = `slot ${width}`;
+          expect(infoCause(part.faceInfo[0]), label).toBe(cause);
+          expect(part.counts.loops, label).toBe(cause ? 1 : 2);
+          if (cause)
+            expect(part.diagnostics, label).toMatch(
+              /collapses the loop to a sliver, .* above the kernel's tolerance 1e-07 mm; face refused/
+            );
+          else expectRecordsPerFace(part);
+        } finally {
+          face.delete();
+        }
+      }
+    }
+  );
+
+  // A sphere cap whose wire lacks its degenerated pole edge: the gap at the
+  // pole is the face's whole u range, over half the period, but one point in
+  // 3D. It is bridged; the half-period guard is for jumps across a seam.
+  variantTest(
+    "a pole without its degenerated edge is bridged",
+    async (oc) => {
+      const axes = new oc.gp_Ax3(
+        new oc.gp_Pnt(0, 0, 0),
+        new oc.gp_Dir(0, 0, 1)
+      );
+      const sphere = new oc.gp_Sphere(axes, 10);
+      for (const u1 of [2 * Math.PI, 4]) {
+        const maker = new oc.BRepBuilderAPI_MakeFace(
+          sphere,
+          0,
+          u1,
+          0.5,
+          Math.PI / 2
+        );
+        const full = maker.Face();
+        const builder = new oc.TopoDS_Builder();
+        const wire = new oc.TopoDS_Wire();
+        builder.MakeWire(wire);
+        const explorer = new oc.TopExp_Explorer(
+          full,
+          oc.TopAbs_ShapeEnum.TopAbs_EDGE,
+          oc.TopAbs_ShapeEnum.TopAbs_SHAPE
+        );
+        let removed = 0;
+        for (; explorer.More(); explorer.Next()) {
+          const edge = oc.TopoDS.Edge(explorer.Current());
+          if (oc.BRep_Tool.Degenerated(edge)) removed++;
+          else builder.Add(wire, edge);
+        }
+        const bare = full.EmptyCopied();
+        builder.Add(bare, wire);
+        const face = oc.TopoDS.Face(bare);
+        try {
+          const label = `u to ${u1}`;
+          expect(removed, label).toBe(1);
+          const part = extract(oc, face);
+          expect(part.conformance.loopGapsClosed, label).toBe(1);
+          expect(part.conformance.kernelClosure, label).toBeLessThan(1e-7);
+          expect(part.tolerance.trimApproximation, label).toBe(0);
+          expect(part.faces[4] & FLAG.approximatedTrims, label).toBe(
+            FLAG.approximatedTrims
+          );
+          expectRecordsPerFace(part);
+        } finally {
+          face.delete();
+          explorer.delete();
+          wire.delete();
+          builder.delete();
+          full.delete();
+          maker.delete();
+        }
+      }
+      sphere.delete();
+      axes.delete();
+    }
+  );
+
+  // A kernel pcurve approximation still above the 1e-3 mm ceiling after its
+  // one refinement is admitted, recorded in word 6 and named in a line.
+  variantTest(
+    "a conversion above the ceiling is recorded and named",
+    async (oc) => {
+      const size = 1e5;
+      const poles = [0, 1, -1, 1, -1, 1, 0].map((y, k) => [
+        (size * k) / 6,
+        size * y,
+      ]);
+      const array = new oc.NCollection_Array1_gp_Pnt(1, poles.length);
+      poles.forEach(([x, y], k) =>
+        array.SetValue(k + 1, new oc.gp_Pnt(x, y, 0))
+      );
+      const curve = new oc.Geom_BezierCurve(array);
+      const wire = new oc.BRepBuilderAPI_MakeWire();
+      wire.Add(new oc.BRepBuilderAPI_MakeEdge(curve).Edge());
+      wire.Add(segment(oc, [size, 0], [size, -3 * size]));
+      wire.Add(segment(oc, [size, -3 * size], [0, -3 * size]));
+      wire.Add(segment(oc, [0, -3 * size], [0, 0]));
+      const plane = xyPlane(oc);
+      const maker = new oc.BRepBuilderAPI_MakeFace(plane, wire.Wire(), true);
+      const face = maker.Face();
+      try {
+        const part = extract(oc, face);
+        expect(part.stats.approximatedCurves).toBe(16);
+        expect(part.tolerance.trimApproximation).toBeGreaterThan(1e-3);
+        expect(part.conformance.kernelClosure).toBe(0);
+        expect(part.diagnostics).toMatch(
+          /^face 0 pcurve: approximated within [\d.]+ mm, above the 1e-3 mm ceiling/
+        );
+        // Not fatal: the face is written.
+        expect(infoCause(part.faceInfo[0])).toBe(0);
+        expect(part.stats.failedFaces).toBe(0);
+      } finally {
+        face.delete();
+        maker.delete();
+        plane.delete();
+        wire.delete();
+        curve.delete();
+        array.delete();
+      }
+    }
+  );
 }
 
 // The writer's bytes for a 10 x 20 x 30 box are pinned (fixtures/face-table/
