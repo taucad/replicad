@@ -1728,6 +1728,369 @@ for (const runtime of runtimes) {
     120_000
   );
 
+  // A closed body with holes cut through one wall, and what they took of the
+  // wall's area: over all its faces, for a hole can cut a wall in two. A hole
+  // is its corners [a, b] in mm (across and along the axis), or a list of such
+  // outlines and [a, b, radius] circles that are fused.
+  const wallCut = (oc, body, holes, at, depth) => {
+    const prism = (points) => {
+      const wire = new oc.BRepBuilderAPI_MakeWire();
+      const corners = points.map(([a, b]) => at.point(oc, a, b));
+      corners.forEach((p, k) =>
+        wire.Add(
+          new oc.BRepBuilderAPI_MakeEdge(
+            p,
+            corners[(k + 1) % corners.length]
+          ).Edge()
+        )
+      );
+      const [x, y] = at.direction;
+      return new oc.BRepPrimAPI_MakePrism(
+        new oc.BRepBuilderAPI_MakeFace(wire.Wire(), true).Face(),
+        new oc.gp_Vec(depth * x, depth * y, 0)
+      ).Shape();
+    };
+    const [bodies, tools] = [
+      new oc.NCollection_List_TopoDS_Shape(),
+      new oc.NCollection_List_TopoDS_Shape(),
+    ];
+    bodies.Append(body);
+    for (const hole of holes)
+      for (const piece of typeof hole[0][0] === "number" ? [hole] : hole)
+        tools.Append(
+          typeof piece[0] === "number"
+            ? new oc.BRepPrimAPI_MakeCylinder(
+                new oc.gp_Ax2(
+                  at.point(oc, piece[0], piece[1]),
+                  new oc.gp_Dir(...at.direction, 0)
+                ),
+                piece[2],
+                depth
+              ).Shape()
+            : prism(piece)
+        );
+    const cut = new oc.BRepAlgoAPI_Cut();
+    cut.SetArguments(bodies);
+    cut.SetTools(tools);
+    cut.Build(new oc.Message_ProgressRange());
+    return cut.Shape();
+  };
+  // `removed` from the written loops and `kernel` from the kernel's own faces.
+  // `scale` is mm² a unit of (u, v) area where the holes are, `full` the whole
+  // wall's area at that scale and `kernelFull` its real area.
+  const wallRemoved = (
+    oc,
+    shape,
+    { kind, full, kernelFull = full, scale, isWall = () => true }
+  ) => {
+    const part = extract(oc, shape);
+    const faces = faceList(oc, shape);
+    let [cause, area, kernelArea] = [0, 0, 0];
+    const written = loopAreas(part);
+    for (let face = 0; face < part.counts.faces; face++) {
+      const [faceKind, offset, first, count] = part.faces.slice(
+        face * FACE_WORDS,
+        face * FACE_WORDS + 4
+      );
+      if (faceKind !== kind || !isWall(part, offset)) continue;
+      cause ||= infoCause(part.faceInfo[face]);
+      area += Math.abs(
+        written.slice(first, first + count).reduce((sum, a) => sum + a, 0)
+      );
+      const properties = new oc.GProp_GProps();
+      oc.BRepGProp.SurfaceProperties(faces[face], properties, false, false);
+      kernelArea += Math.abs(properties.Mass());
+      properties.delete();
+    }
+    return {
+      part,
+      cause,
+      removed: full - area * scale,
+      kernel: kernelFull - kernelArea,
+    };
+  };
+  // The cylinder of the tests above (join tolerance 0.1 mm), the holes centred
+  // at `angle`: 0 is on the seam, 1 is off it.
+  const cylinderWithHoles = (oc, holes, angle) => {
+    const [radius, height, from] = [160, 1000, 95];
+    const [c, s] = [Math.cos(angle), Math.sin(angle)];
+    const at = {
+      direction: [c, s],
+      point: (_, a, b) =>
+        new oc.gp_Pnt(from * c - a * s, from * s + a * c, 500 + b),
+    };
+    const shape = wallCut(
+      oc,
+      new oc.BRepPrimAPI_MakeCylinder(radius, height).Shape(),
+      holes,
+      at,
+      75
+    );
+    return wallRemoved(oc, shape, {
+      kind: KIND.cylinder,
+      full: 2 * Math.PI * radius * height,
+      scale: radius,
+      isWall: (part, offset) =>
+        Math.abs(asFloat(part.surfaces, offset + 12) - radius) < 1e-3,
+    });
+  };
+  const expectWallArea = (label, { cause, removed, kernel, part }) => {
+    expect(cause, `${label}: ${part.diagnostics}`).toBe(0);
+    expect(Math.abs(removed - kernel), label).toBeLessThan(
+      0.02 * kernel + 0.06
+    );
+  };
+  // The same outcome as the twin, `cause`, and the area the kernel has.
+  const expectHolesLikeTwin = (label, on, off, cause) => {
+    expect(on.cause, `${label}: ${on.part.diagnostics}`).toBe(cause);
+    expect(off.cause, `${label}, off the seam`).toBe(cause);
+    if (!cause) for (const holes of [on, off]) expectWallArea(label, holes);
+  };
+  /** A bar 30 mm from the seam with a tooth to each of `tips` mm past it. */
+  const comb = (
+    tips,
+    flat = false,
+    { tooth = 20, gap = 20, back = 10 } = {}
+  ) => {
+    const points = [[30, 0]];
+    tips.forEach((tip, k) => {
+      const b = k * (tooth + gap);
+      points.push([back, b]);
+      if (flat) points.push([-tip, b + tooth * 0.3], [-tip, b + tooth * 0.7]);
+      else points.push([-tip, b + tooth / 2]);
+      points.push([back, b + tooth]);
+    });
+    points.push([30, tips.length * (tooth + gap) - gap]);
+    return points;
+  };
+  const squareAt = (size, a, b) =>
+    squareOutline.map(([x, y]) => [a + x * size, b + y * size]);
+
+  // A hole that crosses the seam more than once: each part past the seam lies
+  // between its own pair of seam edges, and the rest of the hole between the
+  // outer two. They are one hole, and only its whole area says what is lost.
+  variantTest(
+    "a hole with several parts over the seam is drawn",
+    async (oc) => {
+      const cases = [];
+      for (const past of [1e-5, 0.001, 0.02, 0.04, 0.09, 1]) {
+        cases.push(
+          [`two teeth, ${past}`, [comb([past, past])]],
+          [`three flat teeth, ${past}`, [comb([past, past, past], true)]],
+          [`a shallow and two deep teeth, ${past}`, [comb([past, 5, 5])]],
+          [
+            `B with round lobes, ${past}`,
+            [
+              [
+                [10 - past, -10.5, 10],
+                [10 - past, 10.5, 10],
+                [
+                  [10, -20],
+                  [30, -20],
+                  [30, 20],
+                  [10, 20],
+                ],
+              ],
+            ],
+          ],
+          [
+            `S over the seam both ways, ${past}`,
+            [
+              [
+                [-past, 0],
+                [20, -10],
+                [20, -60],
+                [-20, -60],
+                [-20, -80],
+                [40, -80],
+                [40, 40],
+                [20, 40],
+              ],
+            ],
+          ]
+        );
+      }
+      for (const [label, holes] of cases)
+        expectHolesLikeTwin(
+          label,
+          cylinderWithHoles(oc, holes, 0),
+          cylinderWithHoles(oc, holes, 1),
+          0
+        );
+    },
+    60_000
+  );
+
+  // The class: one to three random holes on one seam, each with one to four
+  // teeth of any reach, from either side.
+  variantTest(
+    "random combs on the seam match the same combs off it",
+    async (oc) => {
+      let seed = 9;
+      const random = () => {
+        seed = (seed * 48271) % 2147483647;
+        return seed / 2147483647;
+      };
+      const pick = (list) => list[Math.floor(random() * list.length)];
+      for (let round = 0; round < 60; round++) {
+        const holes = [];
+        let b = -200;
+        for (let k = 0; k < 1 + (round % 3); k++) {
+          const tips = Array.from(
+            { length: 1 + Math.floor(random() * 4) },
+            () =>
+              pick([
+                1e-6, 1e-5, 1e-4, 0.001, 0.01, 0.03, 0.049, 0.06, 0.09, 0.5, 3,
+              ])
+          );
+          const options = {
+            tooth: pick([0.5, 2, 8]),
+            gap: 1 + 5 * random(),
+            back: 0.5 + 8 * random(),
+          };
+          const side = random() < 0.5 ? -1 : 1;
+          const points = comb(tips, random() < 0.4, options);
+          holes.push(points.map(([x, y]) => [side * x, y + b]));
+          b += points.at(-1)[1] + 5;
+        }
+        const on = cylinderWithHoles(oc, holes, 0);
+        expectWallArea(`round ${round}, off`, cylinderWithHoles(oc, holes, 1));
+        // The Boolean can make a face or a loop of its own of the part past the
+        // seam. When that is all below the tolerance, it is refused as ever.
+        if (/every trim below the join tolerance/.test(on.part.diagnostics))
+          expect(on.part.diagnostics, `${round}`).not.toMatch(
+            /hole on the seam/
+          );
+        else expectWallArea(`round ${round}`, on);
+      }
+    },
+    120_000
+  );
+
+  // Holes are judged one by one, however they share the seam. When the piece
+  // of the seam between two of them is itself below the tolerance, one chord
+  // can stand in for trims of both.
+  variantTest(
+    "a tiny hole beside a large one on the seam is refused as off it",
+    async (oc) => {
+      const large = squareAt(120, 0, 0);
+      const grazing = [-90, 0, 90].map((b) => [
+        [-0.04, b],
+        [20, b - 20],
+        [40, b],
+        [20, b + 20],
+      ]);
+      for (const size of [0.02, 0.05, 0.08])
+        for (const [label, holes] of [
+          ...[0.02, 0.05, 0.09, 0.15, 1].map((gap) => [
+            `gap ${gap}`,
+            [large, squareAt(size, 0, 60 + gap + size / 2)],
+          ]),
+          ["below", [large, squareAt(size, 0, -60.05 - size / 2)]],
+          ["beside grazing holes", [...grazing, squareAt(size, 0, 200)]],
+        ])
+          expectHolesLikeTwin(
+            `${size}, ${label}`,
+            cylinderWithHoles(oc, holes, 0),
+            cylinderWithHoles(oc, holes, 1),
+            CAUSE.wireDropped
+          );
+      // Without the tiny hole, or with one of a visible size, all are drawn.
+      for (const holes of [
+        grazing,
+        [large, squareAt(1, 0, 60.55)],
+        [large, squareAt(1, 0, 62), squareAt(5, 2.4, -70)],
+      ])
+        expectHolesLikeTwin(
+          "drawn",
+          cylinderWithHoles(oc, holes, 0),
+          cylinderWithHoles(oc, holes, 1),
+          0
+        );
+    },
+    60_000
+  );
+
+  // A torus has a seam in each direction, and they cross on its outer equator
+  // at angle 0. The twin is a radian away: off the u seam, still on the v seam.
+  variantTest(
+    "holes on both seams of a torus are judged as off them",
+    async (oc) => {
+      const [major, minor] = [100, 30];
+      const torus = (holes, angle) => {
+        const direction = [Math.cos(angle), Math.sin(angle)];
+        const at = {
+          direction,
+          point: (_, a, b) =>
+            new oc.gp_Pnt(
+              110 * direction[0] - a * direction[1],
+              110 * direction[1] + a * direction[0],
+              b
+            ),
+        };
+        return wallRemoved(
+          oc,
+          wallCut(
+            oc,
+            new oc.BRepPrimAPI_MakeTorus(major, minor).Shape(),
+            holes,
+            at,
+            40
+          ),
+          {
+            kind: KIND.torus,
+            full: 4 * Math.PI ** 2 * (major + minor) * minor,
+            kernelFull: 4 * Math.PI ** 2 * major * minor,
+            scale: (major + minor) * minor,
+          }
+        );
+      };
+      const flip = (points) => points.map(([a, b]) => [b, a]);
+      for (const past of [1e-5, 0.001, 0.02, 0.5]) {
+        const teeth = comb([past, past], false, {
+          tooth: 3,
+          gap: 3,
+          back: 3,
+        }).map(([a, b]) => [Math.min(a, 12), b + 1]);
+        for (const [label, hole] of [
+          ["corner over both seams", squareAt(2, 1 - past, 1 - past)],
+          [
+            "cuts the corner",
+            [
+              [-past, 4],
+              [4, -past],
+              [8, 4],
+              [4, 8],
+            ],
+          ],
+          ["two teeth over the u seam", teeth],
+          ["two teeth over the v seam", flip(teeth)],
+        ])
+          expectHolesLikeTwin(
+            `${label}, ${past}`,
+            torus([hole], 0),
+            torus([hole], 1),
+            0
+          );
+      }
+      // Within the tolerance both ways (0.013 mm in v): on the crossing of the
+      // seams a chord keeps half of each notch, and the hole is still refused.
+      const tiny = [
+        [-0.02, -0.003],
+        [0.02, -0.003],
+        [0.02, 0.003],
+        [-0.02, 0.003],
+      ];
+      expectHolesLikeTwin(
+        "tiny",
+        torus([tiny], 0),
+        torus([tiny], 1),
+        CAUSE.wireDropped
+      );
+    },
+    60_000
+  );
+
   // A square hole on the seam a little above the tolerance: its two end moves
   // tilted the 500 mm seam sides, 30 to 40 mm² for a hole of 0.02 mm².
   variantTest(

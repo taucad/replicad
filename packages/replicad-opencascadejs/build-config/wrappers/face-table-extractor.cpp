@@ -1317,27 +1317,131 @@ inline double f32Ulp(double x) {
          static_cast<double>(single);
 }
 
-// Twice the signed area a loop encloses in (u, v), gaps between its curves
-// closed by straight lines: a shoelace sum over 16 points a curve, relative to
-// the loop's first point so a loop far from the origin loses no digits.
-// `boxArea` is the area of those points' box.
-inline double loopArea2(const std::vector<TrimCurve>& curves, double& boxArea) {
-  const Point2 origin = trimPoint(curves.front(), 0);
-  double low[2] = {0, 0}, high[2] = {0, 0}, sum = 0;
-  Point2 last{0, 0};
-  for (const TrimCurve& curve : curves)
+// A shoelace sum over the points of an outline, relative to its first point so
+// one far from the origin loses no digits. The outline closes by a straight
+// line. `area2` is twice its signed area, `boxArea` the area of its box.
+struct Outline {
+  Point2 origin{0, 0}, last{0, 0};
+  double low[2] = {0, 0}, high[2] = {0, 0};
+  double area2 = 0;
+  bool empty = true;
+
+  void add(const Point2& p) {
+    if (empty) origin = p;
+    empty = false;
+    const Point2 q{p[0] - origin[0], p[1] - origin[1]};
+    area2 += last[0] * q[1] - q[0] * last[1];
+    last = q;
+    for (int d = 0; d < 2; d++) {
+      low[d] = std::min(low[d], q[d]);
+      high[d] = std::max(high[d], q[d]);
+    }
+  }
+  // 17 points of a trim, moved by `offset`.
+  void add(const TrimCurve& curve, const Point2& offset = {0, 0}) {
     for (int i = 0; i <= 16; i++) {
       const Point2 p = trimPoint(curve, i / 16.0);
-      const Point2 q{p[0] - origin[0], p[1] - origin[1]};
-      sum += last[0] * q[1] - q[0] * last[1];
-      last = q;
-      for (int d = 0; d < 2; d++) {
-        low[d] = std::min(low[d], q[d]);
-        high[d] = std::max(high[d], q[d]);
-      }
+      add(Point2{p[0] + offset[0], p[1] + offset[1]});
     }
-  boxArea = (high[0] - low[0]) * (high[1] - low[1]);
-  return sum;
+  }
+  double boxArea() const { return (high[0] - low[0]) * (high[1] - low[1]); }
+};
+
+// The outline of a loop, gaps between its curves closed by straight lines.
+inline Outline outlineOf(const std::vector<TrimCurve>& curves) {
+  Outline outline;
+  for (const TrimCurve& curve : curves) outline.add(curve);
+  return outline;
+}
+
+// A closed boundary of the face once the two sides of its seams are glued: a
+// hole that a seam cuts is one of these, however many pieces it is cut into.
+struct GluedBoundary {
+  double area2 = 0;               // twice the area inside the kernel's trims
+  double size[2] = {0, 0};        // the box of those trims
+  double removed2 = 0;            // twice the area that conformance took from it
+  double edit = 0;                // the largest edit of its trims, in mm
+  double kernel = 0;              // the kernel's tolerance of its edges, in mm
+};
+
+// Traces the glued boundaries of one loop. `ownerOf` gets, for each edge use,
+// the index of its boundary, or -1.
+//
+// A seam edge is used twice, once a direction. Where a piece of boundary ends
+// at a seam use, the boundary goes on, on the surface, with what follows the
+// *other* use of that edge: the two uses are the same curve, run opposite
+// ways, so that use ends where this one starts. Following uses this way visits
+// every piece of a hole and only those, whatever else lies on the seam and
+// wherever two seams cross. Each piece is moved by whole periods to start
+// where the last one ended, so the outline's area is the hole's.
+//
+// A boundary that does not close goes around the surface (a cylinder's rim):
+// it encloses no area in (u, v) and has no owner. A seam use whose other use is
+// not in the loop bounds the loop like any edge. A use of a glued seam belongs
+// to the boundary on both of its ends when that is one boundary, else to none.
+inline std::vector<GluedBoundary> glueSeams(const std::vector<TrimCurve>& curves, const std::vector<int>& edgeOf,
+                                            const std::vector<TopoDS_Edge>& loopEdges, const TopoDS_Face& face,
+                                            const double box[4], std::vector<int>& ownerOf,
+                                            std::vector<bool>& glued) {
+  const size_t uses = loopEdges.size();
+  std::vector<GluedBoundary> boundaries;
+  ownerOf.assign(uses, -1);
+  glued.assign(uses, false);
+  std::vector<size_t> other(uses), seams;
+  for (size_t e = 0; e < uses; e++) {
+    if (!BRep_Tool::IsClosed(loopEdges[e], face)) continue;
+    bool found = false;
+    for (size_t k = 0; k < seams.size() && !found; k++) {
+      const size_t f = seams[k];
+      if (glued[f] || !loopEdges[e].IsSame(loopEdges[f]) || loopEdges[e].Orientation() == loopEdges[f].Orientation())
+        continue;
+      other[e] = f;
+      other[f] = e;
+      glued[e] = glued[f] = found = true;
+    }
+    if (!found) seams.push_back(e);
+  }
+  if (std::none_of(glued.begin(), glued.end(), [](bool seam) { return seam; })) return boundaries;
+
+  std::vector<std::vector<size_t>> curvesOf(uses);
+  for (size_t i = 0; i < curves.size(); i++) curvesOf[edgeOf[i]].push_back(i);
+  std::vector<bool> visited(uses, false);
+  for (size_t first = 0; first < uses; first++) {
+    if (glued[first] || visited[first]) continue;
+    Outline outline;
+    Point2 offset{0, 0}, start{0, 0}, end{0, 0};
+    std::vector<size_t> members;
+    bool crossed = false;
+    // Each step is a permutation of the uses, so the walk comes back to `first`.
+    for (size_t e = first; !visited[e];) {
+      visited[e] = true;
+      members.push_back(e);
+      for (size_t i : curvesOf[e]) {
+        const Point2 from = curveStart(curves[i]);
+        if (outline.empty) start = from;
+        else if (crossed) offset = {end[0] - from[0], end[1] - from[1]};
+        crossed = false;
+        outline.add(curves[i], offset);
+        const Point2 to = curveEnd(curves[i]);
+        end = {to[0] + offset[0], to[1] + offset[1]};
+      }
+      for (e = (e + 1) % uses; glued[e]; e = (other[e] + 1) % uses) crossed = true;
+    }
+    // A closed boundary ends where it started; one around the surface ends a
+    // period, at least the width of the face's box, away.
+    if (outline.empty || std::fabs(end[0] - start[0]) > 0.5 * (box[1] - box[0]) ||
+        std::fabs(end[1] - start[1]) > 0.5 * (box[3] - box[2]))
+      continue;
+    for (size_t e : members) ownerOf[e] = static_cast<int>(boundaries.size());
+    boundaries.push_back(
+        {outline.area2, {outline.high[0] - outline.low[0], outline.high[1] - outline.low[1]}});
+  }
+  for (size_t e = 0; e < uses; e++) {
+    if (!glued[e]) continue;
+    const size_t before = (e + uses - 1) % uses, after = (e + 1) % uses;
+    if (!glued[before] && !glued[after] && ownerOf[before] == ownerOf[after]) ownerOf[e] = ownerOf[before];
+  }
+  return boundaries;
 }
 
 enum class LoopOutcome {
@@ -1383,9 +1487,17 @@ enum class LoopOutcome {
 //     the (u, v) area it enclosed (a small hole written as a chord out and
 //     back, a narrow slot whose sides an end move joins) is a sliver that
 //     even-odd containment does not see: it is refused when the edits moved
-//     it by more than the kernel's tolerance in 3D. A hole that a seam cuts is
-//     part of a larger loop, one notch on each side of the seam: its notches
-//     are measured by the same rule, together, each against the seam's line.
+//     it by more than the kernel's tolerance in 3D.
+//   - The same rule holds for a hole that a seam cuts, which is in no loop of
+//     its own. The invariant is the hole's own area: that of its boundary with
+//     the seam glued (glueSeams), less what every edit of a trim of that
+//     boundary took from it. A dropped trim took the area between it and the
+//     part of the chord that stands in for it, an end move the area between
+//     the two positions. So a hole is judged whole: a piece of it may be lost
+//     when the rest holds its area, and a tiny hole is lost whatever is near
+//     it on the seam. One that is no larger than the tolerance is refused
+//     whatever is left of it, as a loop of its own of that size is: chords
+//     can keep a part of it, or make a sliver of its size beside it.
 // Curves and gaps already within the rule are left as they are, so a loop
 // that met V5 is written unchanged. A loop with nothing above tol + m is
 // measured in 3D: within the kernel's tolerance it is dropped and recorded
@@ -1500,83 +1612,28 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
     return true;
   };
 
-  // Holes that a seam cuts: the trims between two kept curves of different
-  // edges of one seam are a notch of such a hole. Its two notches lie between
-  // the same two edges, one on each side of the seam, and are judged together:
-  // both are measured when either has a dropped trim. Only a dropped trim can
-  // lose a notch to a chord, but a hole whose edge just crosses the seam drops
-  // the trims of its shallow notch and none of the other, which holds nearly
-  // all of its area. Around the point where a u and a v seam cross, a chord
-  // cuts each notch's corner and keeps half of it, so there is nothing to
-  // measure.
-  struct SeamHole {
-    int edges[2];
-    double source, kept, scale;  // twice the areas, and the box they are measured in
-    double edit, kernel;         // the largest edit, and the kernel's tolerance there
-    bool dropped;                // a trim of either notch is dropped
-  };
-  std::vector<SeamHole> seamHoles;
-  std::vector<int> closesHole(n, -1);  // the hole whose notch ends at this seam curve
-  size_t firstSeam = n;
-  std::vector<bool> isSeam(loopEdges.size());
-  for (size_t e = 0; e < loopEdges.size(); e++) isSeam[e] = BRep_Tool::IsClosed(loopEdges[e], face);
-  auto alongV = [&](const TrimCurve& curve) {
-    const Point2 a = curveStart(curve), b = curveEnd(curve);
-    return std::fabs(b[1] - a[1]) / degenerateAt[1] > std::fabs(b[0] - a[0]) / degenerateAt[0];
-  };
-  for (size_t i = 0; i < n && firstSeam == n; i++)
-    if (!degenerate[i] && isSeam[edgeOf[i]]) firstSeam = i;
-  if (firstSeam < n) {
-    size_t last = firstSeam;
-    bool droppedSince = false;
-    double kernel = 0;
-    for (size_t k = 1; k <= n; k++) {
-      const size_t i = (firstSeam + k) % n;
-      if (degenerate[i] || !isSeam[edgeOf[i]]) {
-        droppedSince = droppedSince || degenerate[i];
-        kernel = std::max(kernel, kernelTolerance(edgeOf[i], edgeOf[i]));
-        continue;
-      }
-      const TopoDS_Edge& a = loopEdges[edgeOf[last]];
-      const TopoDS_Edge& b = loopEdges[edgeOf[i]];
-      if (!a.IsSame(b) && alongV(curves[last]) == alongV(curves[i])) {
-        size_t h = 0;
-        for (; h < seamHoles.size(); h++) {
-          const TopoDS_Edge& c = loopEdges[seamHoles[h].edges[0]];
-          const TopoDS_Edge& d = loopEdges[seamHoles[h].edges[1]];
-          if ((a.IsSame(c) && b.IsSame(d)) || (a.IsSame(d) && b.IsSame(c))) break;
-        }
-        if (h == seamHoles.size()) seamHoles.push_back({{edgeOf[last], edgeOf[i]}, 0, 0, 0, 0, 0, false});
-        seamHoles[h].kernel = std::max(seamHoles[h].kernel, kernel);
-        seamHoles[h].dropped = seamHoles[h].dropped || droppedSince;
-        closesHole[i] = static_cast<int>(h);
-      }
-      last = i;
-      droppedSince = false;
-      kernel = 0;
-    }
-    // Nothing to judge: the loop is walked from its first kept curve, as ever.
-    if (std::none_of(seamHoles.begin(), seamHoles.end(), [](const SeamHole& hole) { return hole.dropped; })) {
-      seamHoles.clear();
-      std::fill(closesHole.begin(), closesHole.end(), -1);
-    }
-  }
+  // Every edit below is charged to the boundary that owns the trim it edits.
+  std::vector<int> ownerOf;
+  std::vector<bool> glued;
+  std::vector<GluedBoundary> boundaries = glueSeams(curves, edgeOf, loopEdges, face, box, ownerOf, glued);
+  for (size_t e = 0; e < loopEdges.size(); e++)
+    if (ownerOf[e] >= 0)
+      boundaries[ownerOf[e]].kernel =
+          std::max(boundaries[ownerOf[e]].kernel, kernelTolerance(static_cast<int>(e), static_cast<int>(e)));
 
-  // Start at a kept curve (one of a seam when a hole is to be measured, so no
-  // notch wraps around the start), or anywhere when every curve is degenerate.
-  const size_t start = !seamHoles.empty() ? firstSeam : firstKept == n ? 0 : firstKept;
+  // Start at a kept curve, or anywhere when every curve is degenerate.
+  const size_t start = firstKept == n ? 0 : firstKept;
   std::vector<TrimCurve> out;
   std::vector<int> outEdge;
   Point2 anchor = curveStart(curves[start]);
-  std::vector<const TrimCurve*> run;  // dropped curves since the anchor
+  std::vector<size_t> run;            // dropped curves since the anchor
   double editError = 0;               // resolution edits: chords and end moves (word 6)
-  double notchEdit = 0;               // the largest of them since the last seam curve
   double closureError = 0;            // kernel closures: bridges (word 15)
   bool edited = false;
-  auto edit = [&](double mm) {
+  auto edit = [&](double mm, int owner) {
     edited = true;
     editError = std::max(editError, mm);
-    notchEdit = std::max(notchEdit, mm);
+    if (owner >= 0) boundaries[owner].edit = std::max(boundaries[owner].edit, mm);
   };
   auto closure = [&](double mm) {
     edited = true;
@@ -1585,13 +1642,38 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
   // The dropped curves since the anchor are now stood in for by the segment
   // from the anchor to `to`: their distance from it is the approximation.
   auto settleRun = [&](const Point2& to) {
-    // kTrimSamples interior points and the end of each dropped curve (PA-1
-    // S3: at least 8 samples an approximated piece).
-    for (const TrimCurve* curve : run)
-      for (int i = 1; i <= kTrimSamples + 1; i++) {
-        const double tau = static_cast<double>(i) / (kTrimSamples + 1);
-        edit(offChord(trimPoint(*curve, tau), anchor, to));
+    // The closest point to `p` of the segment, in units of the tolerance.
+    const double du = (to[0] - anchor[0]) / degenerateAt[0], dv = (to[1] - anchor[1]) / degenerateAt[1];
+    const double length = du * du + dv * dv;
+    auto foot = [&](const Point2& p) {
+      const double t = length > 0 ? ((p[0] - anchor[0]) / degenerateAt[0] * du +
+                                     (p[1] - anchor[1]) / degenerateAt[1] * dv) / length : 0;
+      const double s = std::min(1.0, std::max(0.0, t));
+      return Point2{anchor[0] + (to[0] - anchor[0]) * s, anchor[1] + (to[1] - anchor[1]) * s};
+    };
+    Point2 last = anchor;
+    for (size_t i : run) {
+      const TrimCurve& curve = curves[i];
+      const int owner = ownerOf[edgeOf[i]];
+      // kTrimSamples interior points and the end of each dropped curve (PA-1
+      // S3: at least 8 samples an approximated piece).
+      for (int k = 1; k <= kTrimSamples + 1; k++) {
+        const double tau = static_cast<double>(k) / (kTrimSamples + 1);
+        edit(offChord(trimPoint(curve, tau), anchor, to), owner);
       }
+      // Between the curve and its part of the segment. Consecutive curves share
+      // a foot, so the parts add up to all that the segment took.
+      const Point2 end = curveEnd(curve);
+      if (owner >= 0) {
+        Outline taken;
+        taken.add(last);
+        taken.add(curve);
+        taken.add(foot(end));
+        taken.add(foot(last));
+        boundaries[owner].removed2 += taken.area2;
+      }
+      last = end;
+    }
     run.clear();
   };
   auto emitChord = [&](const Point2& to, int edge) {
@@ -1604,12 +1686,22 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
   // short piece split off at that end, written after what `out` holds. The
   // previous curve (`atEnd`) is out.back(), so its piece follows it; the next
   // one's piece goes before it.
-  auto moveJoint = [&](TrimCurve& curve, const Point2& p, bool atEnd, int edge) {
+  // The area between the two positions is charged to `owner`.
+  auto moveJoint = [&](TrimCurve& curve, const Point2& p, bool atEnd, int edge, int owner) {
     TrimCurve piece;
-    if (!splitNearEnd(curve, atEnd, degenerateAt, piece)) return moveEnd(curve, p, atEnd);
-    moveEnd(piece, p, atEnd);
-    out.push_back(std::move(piece));
-    outEdge.push_back(edge);
+    const bool split = splitNearEnd(curve, atEnd, degenerateAt, piece);
+    TrimCurve& moving = split ? piece : curve;
+    Outline before, after;
+    if (!atEnd) before.add(p);
+    before.add(moving);
+    if (atEnd) before.add(p);
+    if (!moveEnd(moving, p, atEnd)) return false;
+    after.add(moving);
+    if (owner >= 0) boundaries[owner].removed2 += before.area2 - after.area2;
+    if (split) {
+      out.push_back(std::move(piece));
+      outEdge.push_back(edge);
+    }
     return true;
   };
   // Closes the gap from the anchor to `next`, the start of a kept curve of
@@ -1622,10 +1714,12 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
     }
     if (!exceeds(anchor, next, degenerateAt)) {
       const double moved = apart(anchor, next);
-      if (moveJoint(*nextCurve, anchor, false, nextEdge) ||
-          (!out.empty() && moveJoint(out.back(), next, true, outEdge.back()))) {
+      // At the end of a seam's side, the joint belongs to the hole that cuts it.
+      const int owner = ownerOf[glued[nextEdge] ? lastEdge : nextEdge];
+      if (moveJoint(*nextCurve, anchor, false, nextEdge, owner) ||
+          (!out.empty() && moveJoint(out.back(), next, true, outEdge.back(), owner))) {
         settleRun(next);
-        edit(moved);
+        edit(moved, owner);
         stats.loopGapsClosed++;
         return;
       }
@@ -1648,31 +1742,6 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
       closure(deviation);
     }
     emitChord(next, nextEdge);
-  };
-
-  // The last seam curve as it was written, and where. The notch after it is
-  // measured when the next seam curve closes it: the area between the two seam
-  // curves and the seam's line, along the kernel's trims and as written.
-  size_t seamAt = 0;
-  TrimCurve seamCurve;
-  auto measureNotch = [&](size_t i, const TrimCurve& before, const TrimCurve& after) {
-    if (closesHole[i] >= 0) {
-      SeamHole& hole = seamHoles[closesHole[i]];
-      std::vector<TrimCurve> source{seamCurve};
-      for (size_t k = (i + n - 1) % n; degenerate[k] || !isSeam[edgeOf[k]]; k = (k + n - 1) % n)
-        source.push_back(curves[k]);
-      std::reverse(source.begin() + 1, source.end());
-      source.push_back(before);
-      std::vector<TrimCurve> kept(out.begin() + seamAt, out.end());
-      kept.push_back(after);
-      double sourceBox = 0, keptBox = 0;
-      const double area = loopArea2(source, sourceBox);
-      hole.source += std::fabs(area);
-      hole.kept += loopArea2(kept, keptBox) * (area < 0 ? -1 : 1);
-      hole.scale = std::max(hole.scale, sourceBox);
-      hole.edit = std::max(hole.edit, notchEdit);
-    }
-    if (isSeam[edgeOf[i]]) notchEdit = 0;
   };
 
   Point2 lastEnd = anchor;
@@ -1701,7 +1770,7 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
         }
       }
       dropped = true;
-      run.push_back(&curves[i]);
+      run.push_back(i);
       lastEnd = curveEnd(curves[i]);
       lastEdge = edgeOf[i];
       stats.degenerateTrimsDropped++;
@@ -1709,14 +1778,7 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
       continue;
     }
     TrimCurve next = curves[i];
-    if (k > 0) {
-      closeGap(&next, lastEnd, lastEdge, edgeOf[i]);
-      measureNotch(i, curves[i], next);
-    }
-    if (isSeam[edgeOf[i]]) {
-      seamAt = out.size();
-      seamCurve = next;
-    }
+    if (k > 0) closeGap(&next, lastEnd, lastEdge, edgeOf[i]);
     out.push_back(std::move(next));
     outEdge.push_back(edgeOf[i]);
     anchor = lastEnd = curveEnd(curves[i]);
@@ -1755,7 +1817,6 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
   // A piece split off it is written last, where the loop closes.
   TrimCurve front = out.front();
   closeGap(&front, lastEnd, lastEdge, outEdge.front());
-  measureNotch(start, out.front(), front);
   out.front() = std::move(front);
   if (dropped || edited) approximated = true;
   // V5's resolution may simplify a loop, never lose it, nor a hole that a seam
@@ -1771,12 +1832,23 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
                                formatMm(kernel) + " mm" + (lost ? "; face refused" : ""));
       refused = refused || lost;
     };
-    double sourceBox = 0, writtenBox = 0;
-    const double source = loopArea2(curves, sourceBox);
-    const double kept = loopArea2(out, writtenBox) * (source < 0 ? -1 : 1);
-    check("the loop", std::fabs(source), kept, sourceBox, editError, loopTolerance());
-    for (const SeamHole& hole : seamHoles)
-      if (hole.dropped) check("a hole on the seam", hole.source, hole.kept, hole.scale, hole.edit, hole.kernel);
+    // Twice the areas, each positive before the edits.
+    const Outline source = outlineOf(curves);
+    const double kept = outlineOf(out).area2 * (source.area2 < 0 ? -1 : 1);
+    check("the loop", std::fabs(source.area2), kept, source.boxArea(), editError, loopTolerance());
+    for (const GluedBoundary& hole : boundaries) {
+      const double area = std::fabs(hole.area2), scale = hole.size[0] * hole.size[1];
+      const bool resolved = hole.size[0] > degenerateAt[0] || hole.size[1] > degenerateAt[1];
+      if (!resolved && area > 1e-9 * scale && hole.edit > hole.kernel) {
+        stats.failures.push_back(where + ": a hole on the seam within the join tolerance, " + formatMm(hole.edit) +
+                                 " mm from its trims as written, above the kernel's tolerance " +
+                                 formatMm(hole.kernel) + " mm; face refused");
+        refused = true;
+        continue;
+      }
+      check("a hole on the seam", area, area - hole.removed2 * (hole.area2 < 0 ? -1 : 1), scale, hole.edit,
+            hole.kernel);
+    }
     if (refused) {
       curves.clear();
       return LoopOutcome::kRefused;
