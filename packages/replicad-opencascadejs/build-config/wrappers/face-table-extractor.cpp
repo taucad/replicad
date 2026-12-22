@@ -1502,14 +1502,18 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
 
   // Holes that a seam cuts: the trims between two kept curves of different
   // edges of one seam are a notch of such a hole. Its two notches lie between
-  // the same two edges, one on each side of the seam. Only a notch with a
-  // dropped trim can be lost to a chord. Around the point where a u and a v
-  // seam cross, a chord cuts each notch's corner and keeps half of it, so
-  // there is nothing to measure.
+  // the same two edges, one on each side of the seam, and are judged together:
+  // both are measured when either has a dropped trim. Only a dropped trim can
+  // lose a notch to a chord, but a hole whose edge just crosses the seam drops
+  // the trims of its shallow notch and none of the other, which holds nearly
+  // all of its area. Around the point where a u and a v seam cross, a chord
+  // cuts each notch's corner and keeps half of it, so there is nothing to
+  // measure.
   struct SeamHole {
     int edges[2];
     double source, kept, scale;  // twice the areas, and the box they are measured in
     double edit, kernel;         // the largest edit, and the kernel's tolerance there
+    bool dropped;                // a trim of either notch is dropped
   };
   std::vector<SeamHole> seamHoles;
   std::vector<int> closesHole(n, -1);  // the hole whose notch ends at this seam curve
@@ -1535,20 +1539,26 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
       }
       const TopoDS_Edge& a = loopEdges[edgeOf[last]];
       const TopoDS_Edge& b = loopEdges[edgeOf[i]];
-      if (droppedSince && !a.IsSame(b) && alongV(curves[last]) == alongV(curves[i])) {
+      if (!a.IsSame(b) && alongV(curves[last]) == alongV(curves[i])) {
         size_t h = 0;
         for (; h < seamHoles.size(); h++) {
           const TopoDS_Edge& c = loopEdges[seamHoles[h].edges[0]];
           const TopoDS_Edge& d = loopEdges[seamHoles[h].edges[1]];
           if ((a.IsSame(c) && b.IsSame(d)) || (a.IsSame(d) && b.IsSame(c))) break;
         }
-        if (h == seamHoles.size()) seamHoles.push_back({{edgeOf[last], edgeOf[i]}, 0, 0, 0, 0, 0});
+        if (h == seamHoles.size()) seamHoles.push_back({{edgeOf[last], edgeOf[i]}, 0, 0, 0, 0, 0, false});
         seamHoles[h].kernel = std::max(seamHoles[h].kernel, kernel);
+        seamHoles[h].dropped = seamHoles[h].dropped || droppedSince;
         closesHole[i] = static_cast<int>(h);
       }
       last = i;
       droppedSince = false;
       kernel = 0;
+    }
+    // Nothing to judge: the loop is walked from its first kept curve, as ever.
+    if (std::none_of(seamHoles.begin(), seamHoles.end(), [](const SeamHole& hole) { return hole.dropped; })) {
+      seamHoles.clear();
+      std::fill(closesHole.begin(), closesHole.end(), -1);
     }
   }
 
@@ -1766,7 +1776,7 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
     const double kept = loopArea2(out, writtenBox) * (source < 0 ? -1 : 1);
     check("the loop", std::fabs(source), kept, sourceBox, editError, loopTolerance());
     for (const SeamHole& hole : seamHoles)
-      check("a hole on the seam", hole.source, hole.kept, hole.scale, hole.edit, hole.kernel);
+      if (hole.dropped) check("a hole on the seam", hole.source, hole.kept, hole.scale, hole.edit, hole.kernel);
     if (refused) {
       curves.clear();
       return LoopOutcome::kRefused;

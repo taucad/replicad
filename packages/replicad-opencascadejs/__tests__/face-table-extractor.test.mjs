@@ -461,7 +461,7 @@ const bezierSetPoint = (part, offset, u, v) => {
 };
 
 for (const runtime of runtimes) {
-  const variantTest = (name, callback) =>
+  const variantTest = (name, callback, timeout) =>
     test(`${runtime.name}: ${name}`, async () => {
       expect(
         existsSync(runtime.wasmPath),
@@ -471,7 +471,7 @@ for (const runtime of runtimes) {
       // This package's own builds must carry the extractor.
       expect(typeof oc.ReplicadFaceTableExtractor?.extract).toBe("function");
       await callback(oc);
-    });
+    }, timeout);
 
   variantTest(
     "one call returns a box's version 1 part with mesh face and edge ids",
@@ -1525,35 +1525,45 @@ for (const runtime of runtimes) {
 
   // A cylinder (join tolerance 0.1 mm both ways) with one small hole through
   // its wall, centred `offset` mm from the point at `angle`; the seam is at 0.
-  const drilledCylinder = (oc, { round, size, angle, offset = 0 }) => {
-    const [radius, height, h] = [160, 1000, size / 2];
+  // `outline` gives another hole's corners, in units of `size` from its centre.
+  // The tool starts `depth` mm inside the wall.
+  const squareOutline = [
+    [-0.5, -0.5],
+    [0.5, -0.5],
+    [0.5, 0.5],
+    [-0.5, 0.5],
+  ];
+  const drilledCylinder = (
+    oc,
+    { round, outline = squareOutline, size, angle, offset = 0, depth = 5 }
+  ) => {
+    const [radius, height] = [160, 1000];
+    const from = radius - depth;
     const [c, s] = [Math.cos(angle), Math.sin(angle)];
     const at = (a, b) =>
-      new oc.gp_Pnt((radius - 5) * c - a * s, (radius - 5) * s + a * c, 500 + b);
+      new oc.gp_Pnt(from * c - a * s, from * s + a * c, 500 + b);
     const direction = new oc.gp_Dir(c, s, 0);
     let tool;
     if (round) {
       tool = new oc.BRepPrimAPI_MakeCylinder(
         new oc.gp_Ax2(at(offset, 0), direction),
-        h,
-        10
+        size / 2,
+        depth + 5
       ).Shape();
     } else {
-      const corners = [
-        at(offset - h, -h),
-        at(offset + h, -h),
-        at(offset + h, h),
-        at(offset - h, h),
-      ];
+      const corners = outline.map(([a, b]) => at(offset + a * size, b * size));
       const wire = new oc.BRepBuilderAPI_MakeWire();
       corners.forEach((p, k) =>
         wire.Add(
-          new oc.BRepBuilderAPI_MakeEdge(p, corners[(k + 1) % 4]).Edge()
+          new oc.BRepBuilderAPI_MakeEdge(
+            p,
+            corners[(k + 1) % corners.length]
+          ).Edge()
         )
       );
       tool = new oc.BRepPrimAPI_MakePrism(
         new oc.BRepBuilderAPI_MakeFace(wire.Wire(), true).Face(),
-        new oc.gp_Vec(10 * c, 10 * s, 0)
+        new oc.gp_Vec((depth + 5) * c, (depth + 5) * s, 0)
       ).Shape();
     }
     const [bodies, tools] = [
@@ -1625,6 +1635,97 @@ for (const runtime of runtimes) {
       expect(removed / hole).toBeLessThan(1.05);
       expectRecordsPerFace(part);
     }
+  );
+
+  const diamondOutline = [
+    [-0.5, 0],
+    [0, -0.5],
+    [0.5, 0],
+    [0, 0.5],
+  ];
+  const triangleOutline = [
+    [-0.5, 0],
+    [0.5, -0.5],
+    [0.5, 0.5],
+  ];
+
+  // A hole on the seam is drawn or refused as the same hole a radian away is,
+  // and takes the same area. Its near edge is `past` mm over the seam.
+  const expectLikeOffSeam = (oc, hole, past) => {
+    const placed = { ...hole, offset: hole.size / 2 - past, depth: 65 };
+    const on = drilledCylinder(oc, { ...placed, angle: 0 });
+    const off = drilledCylinder(oc, { ...placed, angle: 1 });
+    const label = `${hole.name} ${hole.size}, ${past} mm past the seam`;
+    expect(on.cause, label).toBe(off.cause);
+    // What V5 may take: a chord over the shallow notch and an end move each
+    // side, all of them within the tolerance over a piece of four. Of a small
+    // hole that is much, so at most 15% of its area.
+    if (!on.cause)
+      expect(Math.abs(on.removed - off.removed), label).toBeLessThan(
+        Math.min(3 * on.tolerance * 4.01 * on.tolerance, 0.15 * off.removed)
+      );
+    return on;
+  };
+
+  // The trims of the shallow notch are dropped and none of the other's, so
+  // only the shallow one was measured, all of it lost, and the face refused:
+  // a hole of any size was, when its edge just crossed the seam.
+  variantTest(
+    "a hole whose edge just crosses the seam is drawn, whatever its size",
+    async (oc) => {
+      const diamond = { name: "diamond", outline: diamondOutline };
+      const round = { name: "round", round: true };
+      for (const [hole, offsets] of [
+        [{ ...diamond, size: 120 }, [1e-6, 1e-5, 0.001, 0.04]],
+        [{ ...diamond, size: 20 }, [1e-6, 1e-5, 0.001, 0.04]],
+        [{ ...round, size: 20 }, [1e-5, 1e-4, 3e-4, 0.001]],
+        [{ ...round, size: 5 }, [1e-5, 1e-4, 3e-4, 0.001]],
+      ])
+        for (const past of offsets) {
+          const { part, cause } = expectLikeOffSeam(oc, hole, past);
+          const label = `${hole.name} ${hole.size}, ${past}`;
+          expect(cause, label).toBe(0);
+          expect(part.conformance.degenerateTrimsDropped, label).toBeGreaterThan(
+            0
+          );
+        }
+    },
+    60_000
+  );
+
+  // The class of the test above: any size, any place on or beside the seam.
+  // Sizes from one to a few tolerances (0.1 to 0.4 mm) are left out: there the
+  // written area, and up to two tolerances the outcome, depends on how the seam
+  // cuts the trims.
+  variantTest(
+    "a hole on or beside the seam matches the same hole off it",
+    async (oc) => {
+      for (const shape of [
+        { name: "round", round: true },
+        { name: "square", outline: squareOutline },
+        { name: "diamond", outline: diamondOutline },
+        { name: "triangle", outline: triangleOutline },
+      ])
+        for (const size of [0.05, 0.08, 0.5, 1, 2, 5, 20, 120])
+          for (const past of [
+            -0.05,
+            0,
+            1e-5,
+            1e-4,
+            0.001,
+            0.01,
+            0.04,
+            0.09,
+            size / 2,
+          ]) {
+            if (past > size / 2) continue;
+            const { cause } = expectLikeOffSeam(oc, { ...shape, size }, past);
+            expect(cause, `${shape.name} ${size}, ${past}`).toBe(
+              size < 0.1 ? CAUSE.wireDropped : 0
+            );
+          }
+    },
+    120_000
   );
 
   // A square hole on the seam a little above the tolerance: its two end moves
