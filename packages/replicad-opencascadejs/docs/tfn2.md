@@ -46,7 +46,7 @@ All values are little-endian.
 | Word   | Value                                                                                              |
 | ------ | -------------------------------------------------------------------------------------------------- |
 | 0 to 5 | Part box (min xyz, max xyz): the union of the face boxes. A face with a void box is left out of it |
-| 6      | `tolerance.trimApproximation` in mm (see "Approximated trims")                                     |
+| 6      | `tolerance.trimApproximation` in mm (see "Approximated trims" and "Loop conformance")              |
 | 7      | `tolerance.surfaceFit` in mm: the largest error of a fitted record, 0 when none                    |
 | 8      | Internal or external edges skipped                                                                 |
 | 9      | Slit edges skipped                                                                                 |
@@ -55,7 +55,7 @@ All values are little-endian.
 | 12     | Loops dropped on untrimmed faces                                                                   |
 | 13     | Trims below V5's join tolerance, dropped (see "Loop conformance")                                  |
 | 14     | Gaps between trims closed (see "Loop conformance")                                                 |
-| 15     | Reserved, 0                                                                                        |
+| 15     | Kernel closures: the largest 3D deviation in mm, 0 when none (see "Loop conformance")              |
 
 ## Sections
 
@@ -105,9 +105,9 @@ Faces are walked in `TopExp_Explorer(FACE)` order. Edges are walked in the order
 The fatal failure causes are:
 
 - **0**: none.
-- **1**: no exact and no fitted record. The face's record is a placeholder identity plane.
-- **2**: a trim was dropped. An edge's pcurve could not be written, so its curves are missing from a loop.
-- **3**: a wire was dropped. Every pcurve of a wire failed, so the loop is missing.
+- **1**: no record to draw. Either the face has no exact and no fitted record, and its record is a placeholder identity plane, or it is untrimmed on an unbounded surface (a plane or an infinite cylinder with no wire), whose box is infinite.
+- **2**: a loop is incomplete. An edge's pcurve could not be written, so its curves are missing from a loop, or a gap between two trims is above what the kernel allows there (see "Loop conformance"), so the loop is open.
+- **3**: a loop is missing. Every pcurve of a wire failed, or the loop is below V5's resolution in `(u, v)`, or would lose its enclosed area to it, but is larger than the kernel's tolerance in 3D (see "Loop conformance").
 
 A face with a cause keeps its words, so the sections stay tiled and the buffer decodes. It must not be drawn, though: a placeholder plane, or a face with a lost hole, is wrong geometry (I7).
 
@@ -158,7 +158,9 @@ The error is measured at 15 interior points of each piece. It is the 3D distance
 When a trim's error exceeds the **ceiling of 1e-3 mm**, its piece count is multiplied once by **4**. This is a fixed step, not an error-driven search. After that step:
 
 - a mapped trim still over the ceiling makes its face fitted in the kernel's parameter, with unmapped trims. A diagnostics line records the refit;
-- a kernel pcurve approximation still over the ceiling is recorded in word 6 as it is.
+- a kernel pcurve approximation still over the ceiling is recorded in word 6 as it is, and a diagnostics line names the face and the error.
+
+The ceiling bounds each converted piece. It does not bound word 6, which also carries the resolution edits of "Loop conformance".
 
 So the structure stays the same while the kernel's topology and knot structure do and no trim crosses the ceiling. A kernel B-spline record follows its knot structure. That is face-table-v1 § 9's limit, not this writer's.
 
@@ -166,9 +168,25 @@ So the structure stays the same while the kernel's topology and knot structure d
 
 Every loop meets rule V5 of face-table-v1 § 14 in the face's written `(u, v)`. The join tolerance is `tol_u = max(1e-6, 1e-4 × (u1 − u0))` from the face box, and the same in `v`. The kernel guarantees neither half of the rule: a knot span, an approximated piece or a short edge can be far below that resolution, and the pcurves of two edges meet only within their shared vertex's tolerance.
 
-- **Degenerate trims.** A trim whose parameter box is within the tolerance in both directions (with a margin of 1.001 for `f32` rounding) is dropped. A run of them is replaced by lines (chords) from the last kept point. A chord is emitted as soon as it spans more than 1.001 times the tolerance, so a chord is never degenerate itself. The largest 3D distance between a dropped trim (at 15 interior points and its end, PA-1 S3) and the segment that replaced it goes to `f64` word 6, and the face is flagged `approximatedTrims`. Word 13 counts the dropped trims.
-- **Gaps above the tolerance.** Where two trims meet with a gap above 1.001 times the tolerance, the gap is closed with a line only when every point of that line (sampled at a quarter, a half, three quarters and its end) is, on the surface, within twice the largest of the shared vertex's and the two edges' tolerances of the previous trim's end. Sampling the line keeps a jump across a seam or a period, whose ends coincide in 3D, open. The rule applies within one edge too, so a single-edge loop that does not close stays open. Otherwise the loop is left open, so the table is refused, and a diagnostics line gives both distances.
-- **Gaps near the tolerance.** A gap above half the tolerance and at most 1.001 times it is closed by moving the next trim's first point onto the previous end (or the previous trim's last point, when the next is an arc), so `f32` rounding cannot open the loop. Between two arcs, neither end moves: a gap within the tolerance stays, and one above it is closed by a line as above.
-- **A loop entirely below the tolerance** is dropped, with a diagnostics line.
+Every threshold below carries an `f32` margin `m = max(1e-3 × tol, 2 × ulp_f32(c))` a direction, where `c` is the largest magnitude of the face box's and the loop's written coordinates (a Bézier's poles included) in that direction. The factor is 3 instead of 2 when a trim of the loop is rational, because a reader divides its end poles by their weights. Rounding a written coordinate moves it by at most half an ulp, so with this margin rounding cannot make a kept trim or a chord degenerate, nor open a join, however far the face is from the origin.
+
+- **Degenerate trims.** A trim whose parameter box is within `tol + m` in both directions is dropped. A run of them is replaced by lines (chords) from the last kept point. A chord is emitted as soon as it spans more than `tol + m`, so a chord is never degenerate itself. The largest 3D distance between a dropped trim (at 15 interior points and its end, PA-1 S3) and the segment that replaced it goes to `f64` word 6, and the face is flagged `approximatedTrims`. Word 13 counts the dropped trims.
+- **Gaps above the tolerance.** Every gap above `tol + m` is a bridge, whether the trim after it is kept or dropped (a chord over a run of dropped trims would otherwise swallow the gap). A bridge is a line, allowed only when:
+  - every point of the line (15 interior samples and its end) is, on the surface, within twice the largest of the shared vertex's and the two edges' tolerances of the previous trim's end. Sampling the line keeps a jump across a seam or a period, whose ends coincide in 3D, open. The rule applies within one edge too, so a single-edge loop that does not close stays open; and
+  - in a closed direction, it spans at most half the period (in the kernel's parameter), so a jump across a small closed surface with a large tolerance is never bridged. A line whose samples all lie within 1e-7 mm of its start is exempt: it runs along a pole, where a wire without its degenerated edge leaves a gap as wide as the face.
+
+  A refused bridge leaves the loop open and makes the face fatal (cause 2). A diagnostics line gives the distances.
+- **Gaps near the tolerance.** A gap above `min(tol / 2, tol − m)` and at most `tol + m` is closed by moving the next trim's first point onto the previous end (or the previous trim's last point, when the next is an arc). Between two arcs, neither end moves: a gap within the tolerance stays, and one above it is a bridge as above.
+- **A loop entirely below the tolerance** is measured in 3D: the diagonal of its box, from 17 points a trim on the surface. When that is within the kernel's tolerance (the largest of its edges' and vertices'), the loop is dropped, and a diagnostics line records it. Otherwise the loop is real but below the contract's resolution in `(u, v)` (a badly non-uniform parameterisation can do that), and the face is fatal (cause 3).
+- **A loop that loses its area.** Chords and end moves may simplify a loop, but not lose it. A hole just above the tolerance can become a chord out and the same chord back, and an end move can join the two sides of a narrow slot. Even-odd containment does not see such a sliver, so the hole would vanish without a refusal. After conformance, the loop's signed area in `(u, v)` is compared with the area of the kernel's trims. When less than a tenth is left, and the edits moved the loop by more than the kernel's tolerance in 3D, the face is fatal (cause 3), as it is for a slightly smaller hole. Within the kernel's tolerance the sliver is written and a diagnostics line records it. This is a test of what is left of the loop, not a ceiling on the edits: a loop that keeps its area is never refused for the size of a chord or a move.
+
+Every edit flags the face `approximatedTrims`. The edits are recorded by class, because each class has its own bound:
+
+| Class           | Edits                                     | Bound                                         | Recorded in   |
+| --------------- | ----------------------------------------- | --------------------------------------------- | ------------- |
+| Resolution edit | Chords, end moves                         | V5's tolerance, in `(u, v)`; no ceiling in mm | `f64` word 6  |
+| Kernel closure  | Bridges, loops dropped as described above | The kernel's own tolerance at the site, in 3D | `f64` word 15 |
+
+A kernel closure is not an approximation of a pcurve: the kernel's tolerance declares the two ends, or the whole loop, to be one point. So it does not count in `tolerance.trimApproximation`. Word 15 holds a bridge's 3D distance from the previous end, or a dropped loop's extent.
 
 Word 14 counts the gaps closed. A loop that already met V5 is written unchanged.
