@@ -218,6 +218,8 @@ constexpr int kTrimSamples = 15;       // interior samples a piece at which a tr
 constexpr double kTrimCeilingMm = 1e-3;  // trim error above which the piece count is refined once
 constexpr int kMaxDegree = 13;         // face-table-v1.md § 6: Bezier degree at most 13 a direction
 constexpr double kLoopAreaKept = 0.1;  // share of a loop's (u, v) area below which conformance has collapsed it
+constexpr double kSplitAbove = 8;      // join tolerances above which an end move splits a trim, not moves it whole
+constexpr double kSplitAt = 4;         // join tolerances from the joint at which it is split
 constexpr double kExactTolerance = 1e-6;
 // faceInfo (section 16), one u32 a face (PA-1 questions 3 and 5):
 //   bits 0..3   parameter map: bit 0 u, bit 1 v is the writer's patch-linear
@@ -1256,6 +1258,57 @@ inline bool moveEnd(TrimCurve& curve, const Point2& p, bool atEnd) {
   return false;
 }
 
+// Splits a line or a Bezier longer than kSplitAbove units (a step `unit` a
+// direction, the larger ratio counts) kSplitAt units from its first (`atEnd`
+// false) or last point. `piece` is the short part at that end and `curve` the
+// rest; together they are the curve, exactly. Returns false, with `curve`
+// unchanged, for a shorter curve or an arc.
+inline bool splitNearEnd(TrimCurve& curve, bool atEnd, const double unit[2], TrimCurve& piece) {
+  if (curve.type != kCurveLine && curve.type != kCurveBezier) return false;
+  std::array<double, 4> box{INFINITY, -INFINITY, INFINITY, -INFINITY};
+  extendCurveBox(box, curve);
+  if (!(std::max((box[1] - box[0]) / unit[0], (box[3] - box[2]) / unit[1]) > kSplitAbove)) return false;
+  const Point2 end = trimPoint(curve, atEnd ? 1 : 0);
+  // Units from the end to the point at `s`, measured from that end.
+  auto reach = [&](double s) {
+    const Point2 p = trimPoint(curve, atEnd ? 1 - s : s);
+    return std::max(std::fabs(p[0] - end[0]) / unit[0], std::fabs(p[1] - end[1]) / unit[1]);
+  };
+  double low = 0, high = 0;
+  for (int i = 1; i <= 64 && high == 0; i++) {
+    if (reach(i / 64.0) >= kSplitAt) high = i / 64.0;
+    else low = i / 64.0;
+  }
+  if (high == 0) return false;  // a Bezier that stays near its end
+  for (int i = 0; i < 60; i++) {
+    const double middle = (low + high) / 2;
+    (reach(middle) >= kSplitAt ? high : low) = middle;
+  }
+  const double tau = atEnd ? 1 - high : high;
+  TrimCurve first = curve, second = curve;
+  if (curve.type == kCurveLine) {
+    const Point2 p = trimPoint(curve, tau);
+    for (int d = 0; d < 2; d++) first.values[2 + d] = second.values[d] = p[d];
+  } else {
+    // De Casteljau on the homogeneous poles.
+    std::vector<double> poles = curve.values;
+    for (int level = 0; level <= curve.degree; level++) {
+      for (int c = 0; c < 3; c++) {
+        first.values[level * 3 + c] = poles[c];
+        second.values[(curve.degree - level) * 3 + c] = poles[(curve.degree - level) * 3 + c];
+      }
+      for (int k = 0; k < (curve.degree - level) * 3; k++) poles[k] += (poles[k + 3] - poles[k]) * tau;
+    }
+  }
+  TrimCurve& rest = atEnd ? first : second;
+  box = {INFINITY, -INFINITY, INFINITY, -INFINITY};
+  extendCurveBox(box, rest);
+  if (box[1] - box[0] <= unit[0] && box[3] - box[2] <= unit[1]) return false;  // it would be degenerate
+  piece = atEnd ? second : first;
+  curve = rest;
+  return true;
+}
+
 // The spacing of f32 values at |x|: a written coordinate moves by at most
 // half of it when it is rounded to the wire.
 inline double f32Ulp(double x) {
@@ -1319,6 +1372,9 @@ enum class LoopOutcome {
 //   - A gap above min(tol / 2, tol - m) and at most tol + m is closed by
 //     moving the next curve's start (or the previous curve's end, when the
 //     next is an arc) onto the previous end, so f32 rounding cannot open it.
+//     A trim longer than kSplitAbove tolerances is split kSplitAt from the
+//     joint and only that piece moves: moving the end of a long trim tilts all
+//     of it, which can take far more area than the gap.
 //   - A chord and an end move are resolution edits: their 3D distance goes to
 //     `trimApproximationMm`. A bridge is a kernel closure: its 3D distance
 //     goes to `kernelClosureMm`. Both flag the face `approximatedTrims`.
@@ -1327,16 +1383,19 @@ enum class LoopOutcome {
 //     the (u, v) area it enclosed (a small hole written as a chord out and
 //     back, a narrow slot whose sides an end move joins) is a sliver that
 //     even-odd containment does not see: it is refused when the edits moved
-//     it by more than the kernel's tolerance in 3D.
+//     it by more than the kernel's tolerance in 3D. A hole that a seam cuts is
+//     part of a larger loop, one notch on each side of the seam: its notches
+//     are measured by the same rule, together, each against the seam's line.
 // Curves and gaps already within the rule are left as they are, so a loop
 // that met V5 is written unchanged. A loop with nothing above tol + m is
 // measured in 3D: within the kernel's tolerance it is dropped and recorded
 // (diagnostics line, `approximatedTrims`, its extent in `kernelClosureMm`);
 // otherwise it is refused.
 inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector<int>& edgeOf,
-                               const std::vector<TopoDS_Edge>& loopEdges, const BRepAdaptor_Surface& surface,
-                               const UVMap& map, const double box[4], const double tol[2], bool& approximated,
-                               bool& open, Stats& stats, const std::string& where) {
+                               const std::vector<TopoDS_Edge>& loopEdges, const TopoDS_Face& face,
+                               const BRepAdaptor_Surface& surface, const UVMap& map, const double box[4],
+                               const double tol[2], bool& approximated, bool& open, Stats& stats,
+                               const std::string& where) {
   const size_t n = curves.size();
   std::vector<std::array<double, 4>> curveBoxes(
       n, std::array<double, 4>{INFINITY, -INFINITY, INFINITY, -INFINITY});
@@ -1441,18 +1500,73 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
     return true;
   };
 
-  // Start at a kept curve, or anywhere when every curve is degenerate.
-  const size_t start = firstKept == n ? 0 : firstKept;
+  // Holes that a seam cuts: the trims between two kept curves of different
+  // edges of one seam are a notch of such a hole. Its two notches lie between
+  // the same two edges, one on each side of the seam. Only a notch with a
+  // dropped trim can be lost to a chord. Around the point where a u and a v
+  // seam cross, a chord cuts each notch's corner and keeps half of it, so
+  // there is nothing to measure.
+  struct SeamHole {
+    int edges[2];
+    double source, kept, scale;  // twice the areas, and the box they are measured in
+    double edit, kernel;         // the largest edit, and the kernel's tolerance there
+  };
+  std::vector<SeamHole> seamHoles;
+  std::vector<int> closesHole(n, -1);  // the hole whose notch ends at this seam curve
+  size_t firstSeam = n;
+  std::vector<bool> isSeam(loopEdges.size());
+  for (size_t e = 0; e < loopEdges.size(); e++) isSeam[e] = BRep_Tool::IsClosed(loopEdges[e], face);
+  auto alongV = [&](const TrimCurve& curve) {
+    const Point2 a = curveStart(curve), b = curveEnd(curve);
+    return std::fabs(b[1] - a[1]) / degenerateAt[1] > std::fabs(b[0] - a[0]) / degenerateAt[0];
+  };
+  for (size_t i = 0; i < n && firstSeam == n; i++)
+    if (!degenerate[i] && isSeam[edgeOf[i]]) firstSeam = i;
+  if (firstSeam < n) {
+    size_t last = firstSeam;
+    bool droppedSince = false;
+    double kernel = 0;
+    for (size_t k = 1; k <= n; k++) {
+      const size_t i = (firstSeam + k) % n;
+      if (degenerate[i] || !isSeam[edgeOf[i]]) {
+        droppedSince = droppedSince || degenerate[i];
+        kernel = std::max(kernel, kernelTolerance(edgeOf[i], edgeOf[i]));
+        continue;
+      }
+      const TopoDS_Edge& a = loopEdges[edgeOf[last]];
+      const TopoDS_Edge& b = loopEdges[edgeOf[i]];
+      if (droppedSince && !a.IsSame(b) && alongV(curves[last]) == alongV(curves[i])) {
+        size_t h = 0;
+        for (; h < seamHoles.size(); h++) {
+          const TopoDS_Edge& c = loopEdges[seamHoles[h].edges[0]];
+          const TopoDS_Edge& d = loopEdges[seamHoles[h].edges[1]];
+          if ((a.IsSame(c) && b.IsSame(d)) || (a.IsSame(d) && b.IsSame(c))) break;
+        }
+        if (h == seamHoles.size()) seamHoles.push_back({{edgeOf[last], edgeOf[i]}, 0, 0, 0, 0, 0});
+        seamHoles[h].kernel = std::max(seamHoles[h].kernel, kernel);
+        closesHole[i] = static_cast<int>(h);
+      }
+      last = i;
+      droppedSince = false;
+      kernel = 0;
+    }
+  }
+
+  // Start at a kept curve (one of a seam when a hole is to be measured, so no
+  // notch wraps around the start), or anywhere when every curve is degenerate.
+  const size_t start = !seamHoles.empty() ? firstSeam : firstKept == n ? 0 : firstKept;
   std::vector<TrimCurve> out;
   std::vector<int> outEdge;
   Point2 anchor = curveStart(curves[start]);
   std::vector<const TrimCurve*> run;  // dropped curves since the anchor
   double editError = 0;               // resolution edits: chords and end moves (word 6)
+  double notchEdit = 0;               // the largest of them since the last seam curve
   double closureError = 0;            // kernel closures: bridges (word 15)
   bool edited = false;
   auto edit = [&](double mm) {
     edited = true;
     editError = std::max(editError, mm);
+    notchEdit = std::max(notchEdit, mm);
   };
   auto closure = [&](double mm) {
     edited = true;
@@ -1476,6 +1590,18 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
     outEdge.push_back(edge);
     anchor = to;
   };
+  // Moves the first or last point of a curve to `p`; of a long one, only a
+  // short piece split off at that end, written after what `out` holds. The
+  // previous curve (`atEnd`) is out.back(), so its piece follows it; the next
+  // one's piece goes before it.
+  auto moveJoint = [&](TrimCurve& curve, const Point2& p, bool atEnd, int edge) {
+    TrimCurve piece;
+    if (!splitNearEnd(curve, atEnd, degenerateAt, piece)) return moveEnd(curve, p, atEnd);
+    moveEnd(piece, p, atEnd);
+    out.push_back(std::move(piece));
+    outEdge.push_back(edge);
+    return true;
+  };
   // Closes the gap from the anchor to `next`, the start of a kept curve of
   // `nextEdge`; `lastEnd` is the end of the curve before it (dropped or not).
   auto closeGap = [&](TrimCurve* nextCurve, const Point2& lastEnd, int lastEdge, int nextEdge) {
@@ -1486,7 +1612,8 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
     }
     if (!exceeds(anchor, next, degenerateAt)) {
       const double moved = apart(anchor, next);
-      if (moveEnd(*nextCurve, anchor, false) || (!out.empty() && moveEnd(out.back(), next, true))) {
+      if (moveJoint(*nextCurve, anchor, false, nextEdge) ||
+          (!out.empty() && moveJoint(out.back(), next, true, outEdge.back()))) {
         settleRun(next);
         edit(moved);
         stats.loopGapsClosed++;
@@ -1511,6 +1638,31 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
       closure(deviation);
     }
     emitChord(next, nextEdge);
+  };
+
+  // The last seam curve as it was written, and where. The notch after it is
+  // measured when the next seam curve closes it: the area between the two seam
+  // curves and the seam's line, along the kernel's trims and as written.
+  size_t seamAt = 0;
+  TrimCurve seamCurve;
+  auto measureNotch = [&](size_t i, const TrimCurve& before, const TrimCurve& after) {
+    if (closesHole[i] >= 0) {
+      SeamHole& hole = seamHoles[closesHole[i]];
+      std::vector<TrimCurve> source{seamCurve};
+      for (size_t k = (i + n - 1) % n; degenerate[k] || !isSeam[edgeOf[k]]; k = (k + n - 1) % n)
+        source.push_back(curves[k]);
+      std::reverse(source.begin() + 1, source.end());
+      source.push_back(before);
+      std::vector<TrimCurve> kept(out.begin() + seamAt, out.end());
+      kept.push_back(after);
+      double sourceBox = 0, keptBox = 0;
+      const double area = loopArea2(source, sourceBox);
+      hole.source += std::fabs(area);
+      hole.kept += loopArea2(kept, keptBox) * (area < 0 ? -1 : 1);
+      hole.scale = std::max(hole.scale, sourceBox);
+      hole.edit = std::max(hole.edit, notchEdit);
+    }
+    if (isSeam[edgeOf[i]]) notchEdit = 0;
   };
 
   Point2 lastEnd = anchor;
@@ -1546,8 +1698,16 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
       if (exceeds(anchor, lastEnd, degenerateAt)) emitChord(lastEnd, edgeOf[i]);
       continue;
     }
-    if (k > 0) closeGap(&curves[i], lastEnd, lastEdge, edgeOf[i]);
-    out.push_back(curves[i]);
+    TrimCurve next = curves[i];
+    if (k > 0) {
+      closeGap(&next, lastEnd, lastEdge, edgeOf[i]);
+      measureNotch(i, curves[i], next);
+    }
+    if (isSeam[edgeOf[i]]) {
+      seamAt = out.size();
+      seamCurve = next;
+    }
+    out.push_back(std::move(next));
     outEdge.push_back(edgeOf[i]);
     anchor = lastEnd = curveEnd(curves[i]);
     lastEdge = edgeOf[i];
@@ -1582,24 +1742,34 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
     return LoopOutcome::kRefused;
   }
   // The closing gap, back to the first written curve.
-  closeGap(&out.front(), lastEnd, lastEdge, outEdge.front());
+  // A piece split off it is written last, where the loop closes.
+  TrimCurve front = out.front();
+  closeGap(&front, lastEnd, lastEdge, outEdge.front());
+  measureNotch(start, out.front(), front);
+  out.front() = std::move(front);
   if (dropped || edited) approximated = true;
-  // V5's resolution may simplify a loop, never lose it. The noise floor keeps
-  // a kernel loop that enclosed nothing to begin with out of the comparison.
+  // V5's resolution may simplify a loop, never lose it, nor a hole that a seam
+  // makes part of it. The noise floor keeps a kernel loop that enclosed
+  // nothing to begin with out of the comparison.
   if (!open && (dropped || edited)) {
+    bool refused = false;
+    auto check = [&](const char* what, double source, double kept, double scale, double moved, double kernel) {
+      if (!(source > 1e-9 * scale) || kept >= kLoopAreaKept * source) return;
+      const bool lost = moved > kernel;
+      stats.failures.push_back(where + ": the join tolerance collapses " + what + " to a sliver, " + formatMm(moved) +
+                               " mm from its trims, " + (lost ? "above" : "within") + " the kernel's tolerance " +
+                               formatMm(kernel) + " mm" + (lost ? "; face refused" : ""));
+      refused = refused || lost;
+    };
     double sourceBox = 0, writtenBox = 0;
     const double source = loopArea2(curves, sourceBox);
     const double kept = loopArea2(out, writtenBox) * (source < 0 ? -1 : 1);
-    if (std::fabs(source) > 1e-9 * sourceBox && kept < kLoopAreaKept * std::fabs(source)) {
-      const double kernel = loopTolerance();
-      const bool lost = editError > kernel;
-      stats.failures.push_back(where + ": the join tolerance collapses the loop to a sliver, " + formatMm(editError) +
-                               " mm from its trims, " + (lost ? "above" : "within") + " the kernel's tolerance " +
-                               formatMm(kernel) + " mm" + (lost ? "; face refused" : ""));
-      if (lost) {
-        curves.clear();
-        return LoopOutcome::kRefused;
-      }
+    check("the loop", std::fabs(source), kept, sourceBox, editError, loopTolerance());
+    for (const SeamHole& hole : seamHoles)
+      check("a hole on the seam", hole.source, hole.kept, hole.scale, hole.edit, hole.kernel);
+    if (refused) {
+      curves.clear();
+      return LoopOutcome::kRefused;
     }
   }
   stats.trimApproximationMm = std::max(stats.trimApproximationMm, editError);
@@ -1787,7 +1957,7 @@ inline void extractPart(const TopoDS_Shape& shape, double linearTolerance, doubl
         edgeOf.resize(curves.size(), static_cast<int>(loopEdges.size()) - 1);
         bool open = false;
         const LoopOutcome outcome =
-            conformLoop(curves, edgeOf, loopEdges, adaptor, map, box, joinTolerance, approximated, open, stats,
+            conformLoop(curves, edgeOf, loopEdges, face, adaptor, map, box, joinTolerance, approximated, open, stats,
                         "face " + std::to_string(ordinal) + " loop " + std::to_string(loopCount));
         // A gap the kernel does not allow leaves the loop open (a boundary
         // with a hole in it); a loop that is real in 3D but below the
