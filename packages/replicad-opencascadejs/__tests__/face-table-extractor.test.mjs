@@ -461,7 +461,7 @@ const bezierSetPoint = (part, offset, u, v) => {
 };
 
 for (const runtime of runtimes) {
-  const variantTest = (name, callback) =>
+  const variantTest = (name, callback, timeout) =>
     test(`${runtime.name}: ${name}`, async () => {
       expect(
         existsSync(runtime.wasmPath),
@@ -471,7 +471,7 @@ for (const runtime of runtimes) {
       // This package's own builds must carry the extractor.
       expect(typeof oc.ReplicadFaceTableExtractor?.extract).toBe("function");
       await callback(oc);
-    });
+    }, timeout);
 
   variantTest(
     "one call returns a box's version 1 part with mesh face and edge ids",
@@ -619,7 +619,8 @@ for (const runtime of runtimes) {
         // Two chords of 0.12 mm stand in for eight steps; the last two
         // steps' 0.06 mm (over half the tolerance) is closed by moving the
         // next edge's start onto the second chord's end.
-        expect(part.counts.curves).toBe(3 + 2 + 2);
+        // That edge is long, so it is split and only the piece at the joint moves.
+        expect(part.counts.curves).toBe(3 + 2 + 2 + 1);
         expect(part.conformance.loopGapsClosed).toBe(1);
         expect(part.faces[4] & FLAG.approximatedTrims).toBe(
           FLAG.approximatedTrims
@@ -1318,37 +1319,813 @@ for (const runtime of runtimes) {
   );
 
   // The same loss through an end move: a slot narrower than the join
-  // tolerance, whose short ends are dropped. Moving one long side's start
-  // onto the other's end folds the slot onto itself.
+  // tolerance, whose short ends are dropped. In a short slot, moving one
+  // side's start onto the other's end folds the slot onto itself. In a long
+  // one only the pieces at the ends move, and the slot is written.
   variantTest(
     "a slot whose sides an end move would join refuses its face",
     async (oc) => {
-      for (const [width, cause] of [
-        [0.04, 0], // the gaps stay within the join tolerance: written as it is
-        [0.08, CAUSE.wireDropped],
-        [0.2, 0],
+      for (const [width, length, cause] of [
+        [0.04, 100, 0], // gaps within half the tolerance: written as it is
+        [0.08, 100, 0],
+        [0.08, 0.6, CAUSE.wireDropped],
+        [0.2, 100, 0],
       ]) {
         const face = plateWithHole(
           oc,
           polygonWire(oc, [
             [450, 500],
-            [550, 500],
-            [550, 500 + width],
+            [450 + length, 500],
+            [450 + length, 500 + width],
             [450, 500 + width],
           ])
         );
         try {
           const part = extract(oc, face);
-          const label = `slot ${width}`;
+          const label = `slot ${width} x ${length}`;
           expect(infoCause(part.faceInfo[0]), label).toBe(cause);
           expect(part.counts.loops, label).toBe(cause ? 1 : 2);
           if (cause)
             expect(part.diagnostics, label).toMatch(
               /collapses the loop to a sliver, .* above the kernel's tolerance 1e-07 mm; face refused/
             );
-          else expectRecordsPerFace(part);
+          else {
+            expectRecordsPerFace(part);
+            expect(
+              Math.abs(loopAreas(part)[1]) / (width * length),
+              label
+            ).toBeCloseTo(1, 1);
+          }
         } finally {
           face.delete();
+        }
+      }
+    }
+  );
+
+  /** Signed (u, v) area of each written loop: a shoelace sum over `steps` chords a curve. */
+  const loopAreas = (part, steps = 32) =>
+    Array.from({ length: part.counts.loops }, (_, loop) => {
+      const [first, count] = part.loops.slice(
+        loop * LOOP_WORDS,
+        loop * LOOP_WORDS + 2
+      );
+      const origin = trimCurvePoint(part, first, 0);
+      let sum = 0;
+      let last = [0, 0];
+      for (let curve = first; curve < first + count; curve++)
+        for (let i = 0; i <= steps; i++) {
+          const [u, v] = trimCurvePoint(part, curve, i / steps);
+          const point = [u - origin[0], v - origin[1]];
+          sum += last[0] * point[1] - point[0] * last[1];
+          last = point;
+        }
+      return sum / 2;
+    });
+
+  // An end move closes a gap of at most the join tolerance (0.1 mm here) by
+  // moving one end of the next trim. A long trim is split four tolerances from
+  // the joint and only that piece moves: moving the end of the whole trim
+  // tilted it, and made a wedge of a 400 mm deep notch (half its area lost).
+  variantTest("an end move does not tilt a long neighbour", async (oc) => {
+    for (const width of [0.06, 0.08, 0.1]) {
+      const wire = polygonWire(oc, [
+        [0, 0],
+        [500, 0],
+        [500, 400],
+        [500 + width, 400],
+        [500 + width, 0],
+        [1000, 0],
+        [1000, 1000],
+        [0, 1000],
+      ]);
+      const maker = new oc.BRepBuilderAPI_MakeFace(wire, true);
+      const face = maker.Face();
+      try {
+        const part = extract(oc, face);
+        const label = `notch ${width}`;
+        expectRecordsPerFace(part);
+        const kept = (1e6 - Math.abs(loopAreas(part)[0])) / (width * 400);
+        expect(kept, label).toBeGreaterThan(0.95);
+        expect(kept, label).toBeLessThan(1.05);
+        // The edit itself is recorded as before.
+        expect(part.tolerance.trimApproximation, label).toBeCloseTo(width, 6);
+        expect(part.faces[4] & FLAG.approximatedTrims, label).toBe(
+          FLAG.approximatedTrims
+        );
+      } finally {
+        face.delete();
+        maker.delete();
+        wire.delete();
+      }
+    }
+  });
+
+  // The same for a Bezier neighbour, split exactly, and for the trim before
+  // the joint, which moves when the next one is an arc.
+  variantTest(
+    "an end move splits a long Bezier, and the trim before an arc",
+    async (oc) => {
+      const tiny = 0.08;
+      const plane = xyPlane(oc);
+      const points = [
+        [500 + tiny, 400],
+        [600, 300],
+        [450, 200],
+        [500 + tiny, 0],
+      ];
+      const array = new oc.NCollection_Array1_gp_Pnt(1, 4);
+      points.forEach(([x, y], k) =>
+        array.SetValue(k + 1, new oc.gp_Pnt(x, y, 0))
+      );
+      const bezier = new oc.Geom_BezierCurve(array);
+      const bezierSide = new oc.BRepBuilderAPI_MakeWire();
+      for (const edge of [
+        segment(oc, [0, 0], [500, 0]),
+        segment(oc, [500, 0], [500, 400]),
+        segment(oc, [500, 400], points[0]),
+        new oc.BRepBuilderAPI_MakeEdge(bezier).Edge(),
+        segment(oc, points[3], [1000, 0]),
+        segment(oc, [1000, 0], [1000, 1000]),
+        segment(oc, [1000, 1000], [0, 1000]),
+        segment(oc, [0, 1000], [0, 0]),
+      ])
+        bezierSide.Add(edge);
+      // The outline 0..1000, its right side a half circle that starts 0.08 mm
+      // above the end of the bottom side.
+      const circle = new oc.gp_Circ(
+        new oc.gp_Ax2(new oc.gp_Pnt(1000, 500, 0), new oc.gp_Dir(0, 0, 1)),
+        500 - tiny
+      );
+      const arcSide = new oc.BRepBuilderAPI_MakeWire();
+      for (const edge of [
+        segment(oc, [0, 0], [1000, 0]),
+        segment(oc, [1000, 0], [1000, tiny]),
+        new oc.BRepBuilderAPI_MakeEdge(
+          circle,
+          -Math.PI / 2,
+          Math.PI / 2
+        ).Edge(),
+        segment(oc, [1000, 1000 - tiny], [0, 1000 - tiny]),
+        segment(oc, [0, 1000 - tiny], [0, 0]),
+      ])
+        arcSide.Add(edge);
+      // The Bezier's area to the right of x = 500 comes off the plate: the
+      // integral of (x - 500) dy, exact for its four poles.
+      let bulge = 0;
+      const at = (t, k) =>
+        points.reduce(
+          (sum, p, i) =>
+            sum + [1, 3, 3, 1][i] * t ** i * (1 - t) ** (3 - i) * p[k],
+          0
+        );
+      for (let i = 0; i < 4000; i++) {
+        const [a, b] = [i / 4000, (i + 1) / 4000];
+        bulge += ((at(a, 0) + at(b, 0)) / 2 - 500) * (at(a, 1) - at(b, 1));
+      }
+      try {
+        for (const [label, wire, curves] of [
+          ["bezier", bezierSide.Wire(), 8],
+          ["arc", arcSide.Wire(), 5],
+        ]) {
+          const maker = new oc.BRepBuilderAPI_MakeFace(plane, wire, true);
+          const face = maker.Face();
+          const part = extract(oc, face);
+          expectRecordsPerFace(part);
+          expect(part.conformance.degenerateTrimsDropped, label).toBe(1);
+          // One trim dropped, one added by the split.
+          expect(part.counts.curves, label).toBe(curves);
+          if (label === "bezier") {
+            // The move takes at most 0.1 mm over the 0.4 mm piece.
+            const area = Math.abs(loopAreas(part, 4000)[0]);
+            expect(Math.abs(area - (1e6 - bulge)), label).toBeLessThan(0.05);
+          } else {
+            // Only the piece at the joint moves: the split is on the side.
+            const bottom = [0, 1, 2, 3, 4]
+              .map((curve) => curveEnds(part, curve))
+              .find(([a, b]) => a[0] === 0 && a[1] === 0 && b[0] > 900);
+            expect(bottom[1][1]).toBe(0);
+            expect(1000 - bottom[1][0]).toBeGreaterThan(0.3);
+            expect(1000 - bottom[1][0]).toBeLessThan(0.7);
+          }
+          face.delete();
+          maker.delete();
+          wire.delete();
+        }
+      } finally {
+        arcSide.delete();
+        bezierSide.delete();
+        circle.delete();
+        bezier.delete();
+        array.delete();
+        plane.delete();
+      }
+    }
+  );
+
+  // A cylinder (join tolerance 0.1 mm both ways) with one small hole through
+  // its wall, centred `offset` mm from the point at `angle`; the seam is at 0.
+  // `outline` gives another hole's corners, in units of `size` from its centre.
+  // The tool starts `depth` mm inside the wall.
+  const squareOutline = [
+    [-0.5, -0.5],
+    [0.5, -0.5],
+    [0.5, 0.5],
+    [-0.5, 0.5],
+  ];
+  const drilledCylinder = (
+    oc,
+    { round, outline = squareOutline, size, angle, offset = 0, depth = 5 }
+  ) => {
+    const [radius, height] = [160, 1000];
+    const from = radius - depth;
+    const [c, s] = [Math.cos(angle), Math.sin(angle)];
+    const at = (a, b) =>
+      new oc.gp_Pnt(from * c - a * s, from * s + a * c, 500 + b);
+    const direction = new oc.gp_Dir(c, s, 0);
+    let tool;
+    if (round) {
+      tool = new oc.BRepPrimAPI_MakeCylinder(
+        new oc.gp_Ax2(at(offset, 0), direction),
+        size / 2,
+        depth + 5
+      ).Shape();
+    } else {
+      const corners = outline.map(([a, b]) => at(offset + a * size, b * size));
+      const wire = new oc.BRepBuilderAPI_MakeWire();
+      corners.forEach((p, k) =>
+        wire.Add(
+          new oc.BRepBuilderAPI_MakeEdge(
+            p,
+            corners[(k + 1) % corners.length]
+          ).Edge()
+        )
+      );
+      tool = new oc.BRepPrimAPI_MakePrism(
+        new oc.BRepBuilderAPI_MakeFace(wire.Wire(), true).Face(),
+        new oc.gp_Vec((depth + 5) * c, (depth + 5) * s, 0)
+      ).Shape();
+    }
+    const [bodies, tools] = [
+      new oc.NCollection_List_TopoDS_Shape(),
+      new oc.NCollection_List_TopoDS_Shape(),
+    ];
+    bodies.Append(new oc.BRepPrimAPI_MakeCylinder(radius, height).Shape());
+    tools.Append(tool);
+    const cut = new oc.BRepAlgoAPI_Cut();
+    cut.SetArguments(bodies);
+    cut.SetTools(tools);
+    cut.Build(new oc.Message_ProgressRange());
+    const part = extract(oc, cut.Shape());
+    const face = Array.from({ length: part.counts.faces }, (_, k) => k).find(
+      (k) =>
+        part.faces[k * FACE_WORDS] === KIND.cylinder &&
+        Math.abs(
+          asFloat(part.surfaces, part.faces[k * FACE_WORDS + 1] + 12) - radius
+        ) < 1e-3
+    );
+    const [firstLoop, loopCount] = part.faces.slice(
+      face * FACE_WORDS + 2,
+      face * FACE_WORDS + 4
+    );
+    const written = loopAreas(part)
+      .slice(firstLoop, firstLoop + loopCount)
+      .reduce((sum, area) => sum + area, 0);
+    return {
+      part,
+      face,
+      cause: infoCause(part.faceInfo[face]),
+      removed: 2 * Math.PI * radius * height - Math.abs(written) * radius,
+      hole: (round ? Math.PI / 4 : 1) * size * size,
+      tolerance: 1e-4 * 2 * Math.PI * radius,
+    };
+  };
+
+  // A hole that crosses the seam is two notches in the outer loop, so the
+  // area of that loop hardly changes when both are lost.
+  variantTest(
+    "a hole lost to the join tolerance is refused on the seam as off it",
+    async (oc) => {
+      for (const round of [false, true])
+        for (const size of [0.05, 0.08])
+          for (const angle of [0, 1]) {
+            const { part, cause } = drilledCylinder(oc, { round, size, angle });
+            const label = `${round ? "round" : "square"} ${size} at ${angle}`;
+            expect(cause, label).toBe(CAUSE.wireDropped);
+            expect(part.stats.failedFaces, label).toBe(1);
+            expect(part.diagnostics, label).toMatch(/face refused/);
+          }
+    }
+  );
+
+  // The two notches are judged together: a hole the seam only grazes keeps
+  // its area when the shallow notch is dropped, so it is drawn.
+  variantTest(
+    "a hole the seam grazes is drawn without its shallow notch",
+    async (oc) => {
+      const { part, cause, removed, hole } = drilledCylinder(oc, {
+        round: true,
+        size: 1,
+        angle: 0,
+        offset: 0.4985,
+      });
+      expect(cause).toBe(0);
+      expect(part.conformance.degenerateTrimsDropped).toBeGreaterThan(0);
+      expect(removed / hole).toBeGreaterThan(0.95);
+      expect(removed / hole).toBeLessThan(1.05);
+      expectRecordsPerFace(part);
+    }
+  );
+
+  const diamondOutline = [
+    [-0.5, 0],
+    [0, -0.5],
+    [0.5, 0],
+    [0, 0.5],
+  ];
+  const triangleOutline = [
+    [-0.5, 0],
+    [0.5, -0.5],
+    [0.5, 0.5],
+  ];
+
+  // A hole on the seam is drawn or refused as the same hole a radian away is,
+  // and takes the same area. Its near edge is `past` mm over the seam.
+  const expectLikeOffSeam = (oc, hole, past) => {
+    const placed = { ...hole, offset: hole.size / 2 - past, depth: 65 };
+    const on = drilledCylinder(oc, { ...placed, angle: 0 });
+    const off = drilledCylinder(oc, { ...placed, angle: 1 });
+    const label = `${hole.name} ${hole.size}, ${past} mm past the seam`;
+    expect(on.cause, label).toBe(off.cause);
+    // What V5 may take: a chord over the shallow notch and an end move each
+    // side, all of them within the tolerance over a piece of four. Of a small
+    // hole that is much, so at most 15% of its area.
+    if (!on.cause)
+      expect(Math.abs(on.removed - off.removed), label).toBeLessThan(
+        Math.min(3 * on.tolerance * 4.01 * on.tolerance, 0.15 * off.removed)
+      );
+    return on;
+  };
+
+  // The trims of the shallow notch are dropped and none of the other's, so
+  // only the shallow one was measured, all of it lost, and the face refused:
+  // a hole of any size was, when its edge just crossed the seam.
+  variantTest(
+    "a hole whose edge just crosses the seam is drawn, whatever its size",
+    async (oc) => {
+      const diamond = { name: "diamond", outline: diamondOutline };
+      const round = { name: "round", round: true };
+      for (const [hole, offsets] of [
+        [{ ...diamond, size: 120 }, [1e-6, 1e-5, 0.001, 0.04]],
+        [{ ...diamond, size: 20 }, [1e-6, 1e-5, 0.001, 0.04]],
+        [{ ...round, size: 20 }, [1e-5, 1e-4, 3e-4, 0.001]],
+        [{ ...round, size: 5 }, [1e-5, 1e-4, 3e-4, 0.001]],
+      ])
+        for (const past of offsets) {
+          const { part, cause } = expectLikeOffSeam(oc, hole, past);
+          const label = `${hole.name} ${hole.size}, ${past}`;
+          expect(cause, label).toBe(0);
+          expect(part.conformance.degenerateTrimsDropped, label).toBeGreaterThan(
+            0
+          );
+        }
+    },
+    60_000
+  );
+
+  // The class of the test above: any size, any place on or beside the seam.
+  // Sizes from one to a few tolerances (0.1 to 0.4 mm) are left out: there the
+  // written area, and up to two tolerances the outcome, depends on how the seam
+  // cuts the trims.
+  variantTest(
+    "a hole on or beside the seam matches the same hole off it",
+    async (oc) => {
+      for (const shape of [
+        { name: "round", round: true },
+        { name: "square", outline: squareOutline },
+        { name: "diamond", outline: diamondOutline },
+        { name: "triangle", outline: triangleOutline },
+      ])
+        for (const size of [0.05, 0.08, 0.5, 1, 2, 5, 20, 120])
+          for (const past of [
+            -0.05,
+            0,
+            1e-5,
+            1e-4,
+            0.001,
+            0.01,
+            0.04,
+            0.09,
+            size / 2,
+          ]) {
+            if (past > size / 2) continue;
+            const { cause } = expectLikeOffSeam(oc, { ...shape, size }, past);
+            expect(cause, `${shape.name} ${size}, ${past}`).toBe(
+              size < 0.1 ? CAUSE.wireDropped : 0
+            );
+          }
+    },
+    120_000
+  );
+
+  // A closed body with holes cut through one wall, and what they took of the
+  // wall's area: over all its faces, for a hole can cut a wall in two. A hole
+  // is its corners [a, b] in mm (across and along the axis), or a list of such
+  // outlines and [a, b, radius] circles that are fused.
+  const wallCut = (oc, body, holes, at, depth) => {
+    const prism = (points) => {
+      const wire = new oc.BRepBuilderAPI_MakeWire();
+      const corners = points.map(([a, b]) => at.point(oc, a, b));
+      corners.forEach((p, k) =>
+        wire.Add(
+          new oc.BRepBuilderAPI_MakeEdge(
+            p,
+            corners[(k + 1) % corners.length]
+          ).Edge()
+        )
+      );
+      const [x, y] = at.direction;
+      return new oc.BRepPrimAPI_MakePrism(
+        new oc.BRepBuilderAPI_MakeFace(wire.Wire(), true).Face(),
+        new oc.gp_Vec(depth * x, depth * y, 0)
+      ).Shape();
+    };
+    const [bodies, tools] = [
+      new oc.NCollection_List_TopoDS_Shape(),
+      new oc.NCollection_List_TopoDS_Shape(),
+    ];
+    bodies.Append(body);
+    for (const hole of holes)
+      for (const piece of typeof hole[0][0] === "number" ? [hole] : hole)
+        tools.Append(
+          typeof piece[0] === "number"
+            ? new oc.BRepPrimAPI_MakeCylinder(
+                new oc.gp_Ax2(
+                  at.point(oc, piece[0], piece[1]),
+                  new oc.gp_Dir(...at.direction, 0)
+                ),
+                piece[2],
+                depth
+              ).Shape()
+            : prism(piece)
+        );
+    const cut = new oc.BRepAlgoAPI_Cut();
+    cut.SetArguments(bodies);
+    cut.SetTools(tools);
+    cut.Build(new oc.Message_ProgressRange());
+    return cut.Shape();
+  };
+  // `removed` from the written loops and `kernel` from the kernel's own faces.
+  // `scale` is mm² a unit of (u, v) area where the holes are, `full` the whole
+  // wall's area at that scale and `kernelFull` its real area.
+  const wallRemoved = (
+    oc,
+    shape,
+    { kind, full, kernelFull = full, scale, isWall = () => true }
+  ) => {
+    const part = extract(oc, shape);
+    const faces = faceList(oc, shape);
+    let [cause, area, kernelArea] = [0, 0, 0];
+    const written = loopAreas(part);
+    for (let face = 0; face < part.counts.faces; face++) {
+      const [faceKind, offset, first, count] = part.faces.slice(
+        face * FACE_WORDS,
+        face * FACE_WORDS + 4
+      );
+      if (faceKind !== kind || !isWall(part, offset)) continue;
+      cause ||= infoCause(part.faceInfo[face]);
+      area += Math.abs(
+        written.slice(first, first + count).reduce((sum, a) => sum + a, 0)
+      );
+      const properties = new oc.GProp_GProps();
+      oc.BRepGProp.SurfaceProperties(faces[face], properties, false, false);
+      kernelArea += Math.abs(properties.Mass());
+      properties.delete();
+    }
+    return {
+      part,
+      cause,
+      removed: full - area * scale,
+      kernel: kernelFull - kernelArea,
+    };
+  };
+  // The cylinder of the tests above (join tolerance 0.1 mm), the holes centred
+  // at `angle`: 0 is on the seam, 1 is off it.
+  const cylinderWithHoles = (oc, holes, angle) => {
+    const [radius, height, from] = [160, 1000, 95];
+    const [c, s] = [Math.cos(angle), Math.sin(angle)];
+    const at = {
+      direction: [c, s],
+      point: (_, a, b) =>
+        new oc.gp_Pnt(from * c - a * s, from * s + a * c, 500 + b),
+    };
+    const shape = wallCut(
+      oc,
+      new oc.BRepPrimAPI_MakeCylinder(radius, height).Shape(),
+      holes,
+      at,
+      75
+    );
+    return wallRemoved(oc, shape, {
+      kind: KIND.cylinder,
+      full: 2 * Math.PI * radius * height,
+      scale: radius,
+      isWall: (part, offset) =>
+        Math.abs(asFloat(part.surfaces, offset + 12) - radius) < 1e-3,
+    });
+  };
+  const expectWallArea = (label, { cause, removed, kernel, part }) => {
+    expect(cause, `${label}: ${part.diagnostics}`).toBe(0);
+    expect(Math.abs(removed - kernel), label).toBeLessThan(
+      0.02 * kernel + 0.06
+    );
+  };
+  // The same outcome as the twin, `cause`, and the area the kernel has.
+  const expectHolesLikeTwin = (label, on, off, cause) => {
+    expect(on.cause, `${label}: ${on.part.diagnostics}`).toBe(cause);
+    expect(off.cause, `${label}, off the seam`).toBe(cause);
+    if (!cause) for (const holes of [on, off]) expectWallArea(label, holes);
+  };
+  /** A bar 30 mm from the seam with a tooth to each of `tips` mm past it. */
+  const comb = (
+    tips,
+    flat = false,
+    { tooth = 20, gap = 20, back = 10 } = {}
+  ) => {
+    const points = [[30, 0]];
+    tips.forEach((tip, k) => {
+      const b = k * (tooth + gap);
+      points.push([back, b]);
+      if (flat) points.push([-tip, b + tooth * 0.3], [-tip, b + tooth * 0.7]);
+      else points.push([-tip, b + tooth / 2]);
+      points.push([back, b + tooth]);
+    });
+    points.push([30, tips.length * (tooth + gap) - gap]);
+    return points;
+  };
+  const squareAt = (size, a, b) =>
+    squareOutline.map(([x, y]) => [a + x * size, b + y * size]);
+
+  // A hole that crosses the seam more than once: each part past the seam lies
+  // between its own pair of seam edges, and the rest of the hole between the
+  // outer two. They are one hole, and only its whole area says what is lost.
+  variantTest(
+    "a hole with several parts over the seam is drawn",
+    async (oc) => {
+      const cases = [];
+      for (const past of [1e-5, 0.001, 0.02, 0.04, 0.09, 1]) {
+        cases.push(
+          [`two teeth, ${past}`, [comb([past, past])]],
+          [`three flat teeth, ${past}`, [comb([past, past, past], true)]],
+          [`a shallow and two deep teeth, ${past}`, [comb([past, 5, 5])]],
+          [
+            `B with round lobes, ${past}`,
+            [
+              [
+                [10 - past, -10.5, 10],
+                [10 - past, 10.5, 10],
+                [
+                  [10, -20],
+                  [30, -20],
+                  [30, 20],
+                  [10, 20],
+                ],
+              ],
+            ],
+          ],
+          [
+            `S over the seam both ways, ${past}`,
+            [
+              [
+                [-past, 0],
+                [20, -10],
+                [20, -60],
+                [-20, -60],
+                [-20, -80],
+                [40, -80],
+                [40, 40],
+                [20, 40],
+              ],
+            ],
+          ]
+        );
+      }
+      for (const [label, holes] of cases)
+        expectHolesLikeTwin(
+          label,
+          cylinderWithHoles(oc, holes, 0),
+          cylinderWithHoles(oc, holes, 1),
+          0
+        );
+    },
+    60_000
+  );
+
+  // The class: one to three random holes on one seam, each with one to four
+  // teeth of any reach, from either side.
+  variantTest(
+    "random combs on the seam match the same combs off it",
+    async (oc) => {
+      let seed = 9;
+      const random = () => {
+        seed = (seed * 48271) % 2147483647;
+        return seed / 2147483647;
+      };
+      const pick = (list) => list[Math.floor(random() * list.length)];
+      for (let round = 0; round < 60; round++) {
+        const holes = [];
+        let b = -200;
+        for (let k = 0; k < 1 + (round % 3); k++) {
+          const tips = Array.from(
+            { length: 1 + Math.floor(random() * 4) },
+            () =>
+              pick([
+                1e-6, 1e-5, 1e-4, 0.001, 0.01, 0.03, 0.049, 0.06, 0.09, 0.5, 3,
+              ])
+          );
+          const options = {
+            tooth: pick([0.5, 2, 8]),
+            gap: 1 + 5 * random(),
+            back: 0.5 + 8 * random(),
+          };
+          const side = random() < 0.5 ? -1 : 1;
+          const points = comb(tips, random() < 0.4, options);
+          holes.push(points.map(([x, y]) => [side * x, y + b]));
+          b += points.at(-1)[1] + 5;
+        }
+        const on = cylinderWithHoles(oc, holes, 0);
+        expectWallArea(`round ${round}, off`, cylinderWithHoles(oc, holes, 1));
+        // The Boolean can make a face or a loop of its own of the part past the
+        // seam. When that is all below the tolerance, it is refused as ever.
+        if (/every trim below the join tolerance/.test(on.part.diagnostics))
+          expect(on.part.diagnostics, `${round}`).not.toMatch(
+            /hole on the seam/
+          );
+        else expectWallArea(`round ${round}`, on);
+      }
+    },
+    120_000
+  );
+
+  // Holes are judged one by one, however they share the seam. When the piece
+  // of the seam between two of them is itself below the tolerance, one chord
+  // can stand in for trims of both.
+  variantTest(
+    "a tiny hole beside a large one on the seam is refused as off it",
+    async (oc) => {
+      const large = squareAt(120, 0, 0);
+      const grazing = [-90, 0, 90].map((b) => [
+        [-0.04, b],
+        [20, b - 20],
+        [40, b],
+        [20, b + 20],
+      ]);
+      for (const size of [0.02, 0.05, 0.08])
+        for (const [label, holes] of [
+          ...[0.02, 0.05, 0.09, 0.15, 1].map((gap) => [
+            `gap ${gap}`,
+            [large, squareAt(size, 0, 60 + gap + size / 2)],
+          ]),
+          ["below", [large, squareAt(size, 0, -60.05 - size / 2)]],
+          ["beside grazing holes", [...grazing, squareAt(size, 0, 200)]],
+        ])
+          expectHolesLikeTwin(
+            `${size}, ${label}`,
+            cylinderWithHoles(oc, holes, 0),
+            cylinderWithHoles(oc, holes, 1),
+            CAUSE.wireDropped
+          );
+      // Without the tiny hole, or with one of a visible size, all are drawn.
+      for (const holes of [
+        grazing,
+        [large, squareAt(1, 0, 60.55)],
+        [large, squareAt(1, 0, 62), squareAt(5, 2.4, -70)],
+      ])
+        expectHolesLikeTwin(
+          "drawn",
+          cylinderWithHoles(oc, holes, 0),
+          cylinderWithHoles(oc, holes, 1),
+          0
+        );
+    },
+    60_000
+  );
+
+  // A torus has a seam in each direction, and they cross on its outer equator
+  // at angle 0. The twin is a radian away: off the u seam, still on the v seam.
+  variantTest(
+    "holes on both seams of a torus are judged as off them",
+    async (oc) => {
+      const [major, minor] = [100, 30];
+      const torus = (holes, angle) => {
+        const direction = [Math.cos(angle), Math.sin(angle)];
+        const at = {
+          direction,
+          point: (_, a, b) =>
+            new oc.gp_Pnt(
+              110 * direction[0] - a * direction[1],
+              110 * direction[1] + a * direction[0],
+              b
+            ),
+        };
+        return wallRemoved(
+          oc,
+          wallCut(
+            oc,
+            new oc.BRepPrimAPI_MakeTorus(major, minor).Shape(),
+            holes,
+            at,
+            40
+          ),
+          {
+            kind: KIND.torus,
+            full: 4 * Math.PI ** 2 * (major + minor) * minor,
+            kernelFull: 4 * Math.PI ** 2 * major * minor,
+            scale: (major + minor) * minor,
+          }
+        );
+      };
+      const flip = (points) => points.map(([a, b]) => [b, a]);
+      for (const past of [1e-5, 0.001, 0.02, 0.5]) {
+        const teeth = comb([past, past], false, {
+          tooth: 3,
+          gap: 3,
+          back: 3,
+        }).map(([a, b]) => [Math.min(a, 12), b + 1]);
+        for (const [label, hole] of [
+          ["corner over both seams", squareAt(2, 1 - past, 1 - past)],
+          [
+            "cuts the corner",
+            [
+              [-past, 4],
+              [4, -past],
+              [8, 4],
+              [4, 8],
+            ],
+          ],
+          ["two teeth over the u seam", teeth],
+          ["two teeth over the v seam", flip(teeth)],
+        ])
+          expectHolesLikeTwin(
+            `${label}, ${past}`,
+            torus([hole], 0),
+            torus([hole], 1),
+            0
+          );
+      }
+      // Within the tolerance both ways (0.013 mm in v): on the crossing of the
+      // seams a chord keeps half of each notch, and the hole is still refused.
+      const tiny = [
+        [-0.02, -0.003],
+        [0.02, -0.003],
+        [0.02, 0.003],
+        [-0.02, 0.003],
+      ];
+      expectHolesLikeTwin(
+        "tiny",
+        torus([tiny], 0),
+        torus([tiny], 1),
+        CAUSE.wireDropped
+      );
+    },
+    60_000
+  );
+
+  // A square hole on the seam a little above the tolerance: its two end moves
+  // tilted the 500 mm seam sides, 30 to 40 mm² for a hole of 0.02 mm².
+  variantTest(
+    "a hole on the seam does not tilt the seam's sides",
+    async (oc) => {
+      for (const size of [0.12, 0.16]) {
+        const { part, face, cause, removed, hole, tolerance } = drilledCylinder(oc, {
+          round: false,
+          size,
+          angle: 0,
+        });
+        const label = `hole ${size}`;
+        expect(cause, label).toBe(0);
+        // Two end moves, each at most the tolerance over a piece of four.
+        expect(Math.abs(removed - hole), label).toBeLessThan(
+          2 * tolerance * 4.01 * tolerance
+        );
+        expect(removed, label).toBeGreaterThan(0.1 * hole);
+        // The drilled face meets V5. (The hole's own walls are 0.12 mm wide and
+        // bounded by arcs of radius 160, whose f32 ends are coarser than that
+        // face's join tolerance, so expectRecordsPerFace does not apply.)
+        const [first, count] = part.loops.slice(
+          part.faces[face * FACE_WORDS + 2] * LOOP_WORDS
+        );
+        for (let curve = first; curve < first + count; curve++) {
+          const [u0, u1, v0, v1] = curveBox(part, curve);
+          const end = curveEnds(part, curve)[1];
+          const next = curveEnds(
+            part,
+            curve + 1 < first + count ? curve + 1 : first
+          )[0];
+          const [tolU, tolV] = [tolerance / 160, 0.1];
+          expect(u1 - u0 > tolU || v1 - v0 > tolV, label).toBe(true);
+          expect(Math.abs(end[0] - next[0]), label).toBeLessThanOrEqual(tolU);
+          expect(Math.abs(end[1] - next[1]), label).toBeLessThanOrEqual(tolV);
         }
       }
     }
