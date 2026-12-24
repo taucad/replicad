@@ -36,12 +36,19 @@ export class LinearPhysicalProperties extends PhysicalProperties {
   }
 }
 
+/**
+ * The relative error that OpenCascade may leave in a volume or an area. Without
+ * it, OpenCascade samples each face a fixed number of times and says nothing
+ * about the error, which reaches 8% of the volume on a twisted gear.
+ */
+const ACCURACY = 1e-5;
+
 export function measureShapeSurfaceProperties(
   shape: Face | Shape3D
 ): SurfacePhysicalProperties {
   const oc = getOC();
   const properties = new oc.GProp_GProps();
-  oc.BRepGProp.SurfaceProperties(shape.wrapped, properties, false, false);
+  oc.BRepGProp.SurfaceProperties(shape.wrapped, properties, ACCURACY, false);
   return new SurfacePhysicalProperties(properties);
 }
 
@@ -62,7 +69,7 @@ export function measureShapeVolumeProperties(
   oc.BRepGProp.VolumeProperties(
     shape.wrapped,
     properties,
-    false,
+    ACCURACY,
     false,
     false
   );
