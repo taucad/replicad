@@ -28,7 +28,14 @@ const KIND = {
   torus: 4,
   bezierSet: 7,
 };
-const FLAG = { reversed: 1, untrimmed: 8, fitted: 32, approximatedTrims: 64 };
+const FLAG = {
+  reversed: 1,
+  closedU: 2,
+  closedV: 4,
+  untrimmed: 8,
+  fitted: 32,
+  approximatedTrims: 64,
+};
 // faceInfo: bits 0..3 parameter map, 8..11 fatal cause, 16..31 surface class.
 const MAP = { u: 1, v: 2 };
 const CAUSE = { noRecord: 1, trimDropped: 2, wireDropped: 3 };
@@ -675,6 +682,88 @@ for (const runtime of runtimes) {
     }
   );
 
+  const closedOf = (part, face) =>
+    part.faces[face * FACE_WORDS + 4] & (FLAG.closedU | FLAG.closedV);
+
+  // Tau's `vase` at heights 100 and 101. Its rim fillets, faces 1 and 5, are
+  // rational B-splines around the axis, whose first and last rows of poles
+  // agree to 1e-12 mm and of weights to a few ulp. OpenCascade's
+  // `IsVClosed()` compares the weights to one ulp, and answers no and yes at
+  // height 100, yes and no at 101. Face 0 is a full-turn offset surface, for
+  // which `IsUClosed()` is always no.
+  variantTest("a full turn is closed however its weights round", async (oc) => {
+    const parts = ["vase-h100", "vase-h101"].map((name) => {
+      const shape = readFixture(oc, name);
+      try {
+        const part = extract(oc, shape);
+        // The answer does not depend on the triangulation.
+        oc.ReplicadMeshExtractor.mesh(shape, TOLERANCE, ANGULAR_TOLERANCE);
+        expect(extract(oc, shape).faces).toEqual(part.faces);
+        return part;
+      } finally {
+        shape.delete();
+      }
+    });
+    for (const part of parts) {
+      expect(part.counts.faces).toBe(11);
+      expect(
+        Array.from({ length: 11 }, (_, face) => closedOf(part, face))
+      ).toEqual([
+        FLAG.closedU,
+        FLAG.closedV,
+        FLAG.closedU,
+        0,
+        FLAG.closedU,
+        FLAG.closedV,
+        0,
+        FLAG.closedU,
+        FLAG.closedU,
+        FLAG.closedU,
+        0,
+      ]);
+    }
+    // Everything Tau's structure signature reads of the faces and loops.
+    const structure = (part) => [
+      part.counts.curves,
+      part.counts.trimPoles,
+      part.counts.surfaceWords,
+      ...part.faces.filter((_, k) => k % FACE_WORDS <= 5),
+      ...part.loops,
+      ...part.curves.filter((_, k) => k % CURVE_WORDS === 0),
+    ];
+    expect(structure(parts[1])).toEqual(structure(parts[0]));
+  });
+
+  variantTest("a face that opens loses its closed flag", async (oc) => {
+    const wall = (shape) => {
+      const part = extract(oc, shape);
+      return Array.from({ length: part.counts.faces }, (_, face) => face)
+        .filter((face) => part.faces[face * FACE_WORDS] === KIND.cylinder)
+        .map((face) => closedOf(part, face));
+    };
+    const turn = (angle) =>
+      new oc.BRepPrimAPI_MakeCylinder(10, 20, angle).Shape();
+    expect(wall(turn(2 * Math.PI))).toEqual([FLAG.closedU]);
+    expect(wall(turn(2 * Math.PI - 1e-3))).toEqual([0]);
+
+    // A slot down the wall opposite the seam leaves two faces, one on each
+    // side of the seam edge. Neither goes round.
+    const bodies = new oc.NCollection_List_TopoDS_Shape();
+    const tools = new oc.NCollection_List_TopoDS_Shape();
+    bodies.Append(turn(2 * Math.PI));
+    tools.Append(
+      new oc.BRepPrimAPI_MakeBox(
+        new oc.gp_Pnt(-12, -1, -1),
+        new oc.gp_Pnt(-8, 1, 21)
+      ).Shape()
+    );
+    const cut = new oc.BRepAlgoAPI_Cut();
+    cut.SetArguments(bodies);
+    cut.SetTools(tools);
+    cut.Build(new oc.Message_ProgressRange());
+    expect(wall(cut.Shape())).toEqual([0, 0]);
+  });
+
   // A whole torus unified into one face (ShapeUpgrade_UnifySameDomain after
   // a fuse, standing-fan's badge ring) has no wire at all: it is untrimmed.
   variantTest("a face with no wire is untrimmed", async (oc) => {
@@ -684,6 +773,7 @@ for (const runtime of runtimes) {
       expect(part.counts.faces).toBe(1);
       expect(part.faces[0]).toBe(KIND.torus);
       expect(part.faces[4] & FLAG.untrimmed).toBe(FLAG.untrimmed);
+      expect(closedOf(part, 0)).toBe(FLAG.closedU | FLAG.closedV);
       expect(part.faces[3]).toBe(0);
       expectRecordsPerFace(part);
     } finally {

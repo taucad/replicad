@@ -121,7 +121,11 @@
 //     direction), and consecutive trims joined within it; a gap between two
 //     edges' trims is closed only within the kernel's tolerance there;
 //   - flags `fitted` and `approximatedTrims` per face, and `closed` per part,
-//     come from this writer and the kernel; nothing is derived from edges;
+//     come from this writer and the kernel; nothing is derived from the
+//     written edges;
+//   - flags `closedU` and `closedV` follow the kernel's seam edges and
+//     periods, never a comparison of a surface's poles or weights
+//     (`closedDirections`);
 //   - face frames are written as the kernel gives them (left-handed ones
 //     included, counted in header word 48). One core function in Tau's writer
 //     normalises them, on the f32 words and the shadows alike.
@@ -149,12 +153,14 @@
 #include <Geom_BSplineSurface.hxx>
 #include <Geom_BezierCurve.hxx>
 #include <Geom_BezierSurface.hxx>
+#include <Geom_Surface.hxx>
 #include <NCollection_Array1.hxx>
 #include <NCollection_IndexedMap.hxx>
 #include <Precision.hxx>
 #include <Standard_Failure.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopLoc_Location.hxx>
 #include <TopTools_ShapeMapHasher.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
@@ -171,6 +177,8 @@
 #include <gp_Elips.hxx>
 #include <gp_Elips2d.hxx>
 #include <gp_Pln.hxx>
+#include <gp_Pnt.hxx>
+#include <gp_Pnt2d.hxx>
 #include <gp_Sphere.hxx>
 #include <gp_Torus.hxx>
 
@@ -1364,6 +1372,74 @@ struct GluedBoundary {
   double kernel = 0;              // the kernel's tolerance of its edges, in mm
 };
 
+// Whether the face goes all the way round in u and in v (flags `closedU` and
+// `closedV`). A direction is closed when one of these holds:
+//   - one seam edge bounds the face on both sides, its two pcurves a whole turn
+//     apart in that direction. This is the kernel's topology: a seam is there
+//     or it is not, so the flag changes only when the face opens or closes;
+//   - the surface is periodic there and the face's box is one period wide
+//     (`IsUClosed()`, `IsVClosed()`). A helical face, whose turns end on two
+//     different edges, has no seam but meets itself all the same;
+//   - the face has no wire, so it is all of its surface, and the surface's two
+//     ends are one curve within the kernel's tolerance.
+//
+// `IsUClosed()` and `IsVClosed()` are not asked about any other surface. On a
+// rational B-spline they compare the weights of its first and last rows to one
+// ulp (Geom_BSplineCurve::IsEqual), so the rounding of a fillet's own
+// arithmetic decides, and on an offset of a B-spline they always answer no.
+//
+// The edge is asked about the surface, not the face: the face form also reads
+// the triangulation, and a table must not depend on whether the shape was
+// meshed.
+inline std::array<bool, 2> closedDirections(const TopoDS_Face& face, const BRepAdaptor_Surface& surface,
+                                            const double box[4]) {
+  const bool periodic[2] = {surface.IsUPeriodic(), surface.IsVPeriodic()};
+  std::array<bool, 2> closed{periodic[0] && surface.IsUClosed(), periodic[1] && surface.IsVClosed()};
+  // The two sides of a seam are this far apart, or not apart at all.
+  const double turn[2] = {periodic[0] ? surface.UPeriod() : box[1] - box[0],
+                          periodic[1] ? surface.VPeriod() : box[3] - box[2]};
+  TopLoc_Location location;
+  const Handle(Geom_Surface)& geometry = BRep_Tool::Surface(face, location);
+  std::vector<TopoDS_Edge> seams;
+  for (TopExp_Explorer explorer(face, TopAbs_EDGE); explorer.More(); explorer.Next()) {
+    const TopoDS_Edge& edge = TopoDS::Edge(explorer.Current());
+    if (!isTrimOrientation(edge.Orientation()) || !BRep_Tool::IsClosed(edge, geometry, location)) continue;
+    // Two faces of one surface can also meet at such an edge, each on one side.
+    const bool bothSides = std::any_of(seams.begin(), seams.end(), [&](const TopoDS_Edge& seam) {
+      return seam.IsSame(edge) && seam.Orientation() != edge.Orientation();
+    });
+    if (!bothSides) {
+      seams.push_back(edge);
+      continue;
+    }
+    double first, last;
+    const Handle(Geom2d_Curve) one = BRep_Tool::CurveOnSurface(edge, face, first, last);
+    const Handle(Geom2d_Curve) other = BRep_Tool::CurveOnSurface(TopoDS::Edge(edge.Reversed()), face, first, last);
+    if (one.IsNull() || other.IsNull()) continue;
+    const gp_Pnt2d a = one->Value((first + last) / 2), b = other->Value((first + last) / 2);
+    if (std::fabs(a.X() - b.X()) > 0.5 * turn[0]) closed[0] = true;
+    if (std::fabs(a.Y() - b.Y()) > 0.5 * turn[1]) closed[1] = true;
+  }
+  if (TopExp_Explorer(face, TopAbs_WIRE).More() ||
+      std::any_of(box, box + 4, [](double end) { return Precision::IsInfinite(end); }))
+    return closed;
+
+  const double allowed = std::max(BRep_Tool::Tolerance(face), Precision::Confusion());
+  for (int d = 0; d < 2; d++) {
+    if (closed[d]) continue;
+    const int across = 2 * (1 - d);
+    double gap = 0;
+    for (int i = 0; i <= kTrimSamples + 1; i++) {
+      const double t = box[across] + (box[across + 1] - box[across]) * i / (kTrimSamples + 1);
+      const gp_Pnt start = d == 0 ? surface.Value(box[0], t) : surface.Value(t, box[2]);
+      const gp_Pnt end = d == 0 ? surface.Value(box[1], t) : surface.Value(t, box[3]);
+      gap = std::max(gap, start.Distance(end));
+    }
+    closed[d] = gap <= allowed;
+  }
+  return closed;
+}
+
 // Traces the glued boundaries of one loop. `ownerOf` gets, for each edge use,
 // the index of its boundary, or -1.
 //
@@ -1506,8 +1582,8 @@ enum class LoopOutcome {
 inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector<int>& edgeOf,
                                const std::vector<TopoDS_Edge>& loopEdges, const TopoDS_Face& face,
                                const BRepAdaptor_Surface& surface, const UVMap& map, const double box[4],
-                               const double tol[2], bool& approximated, bool& open, Stats& stats,
-                               const std::string& where) {
+                               const std::array<bool, 2>& faceClosed, const double tol[2], bool& approximated,
+                               bool& open, Stats& stats, const std::string& where) {
   const size_t n = curves.size();
   std::vector<std::array<double, 4>> curveBoxes(
       n, std::array<double, 4>{INFINITY, -INFINITY, INFINITY, -INFINITY});
@@ -1593,7 +1669,7 @@ inline LoopOutcome conformLoop(std::vector<TrimCurve>& curves, const std::vector
     // its degenerated edge), where any span is right.
     for (int d = 0; d < 2 && gap > Precision::Confusion(); d++) {
       const bool periodic = d == 0 ? surface.IsUPeriodic() : surface.IsVPeriodic();
-      const bool closed = d == 0 ? surface.IsUClosed() : surface.IsVClosed();
+      const bool closed = faceClosed[d] || (d == 0 ? surface.IsUClosed() : surface.IsVClosed());
       if (!periodic && !closed) continue;
       const double period = periodic ? (d == 0 ? surface.UPeriod() : surface.VPeriod()) : box[2 * d + 1] - box[2 * d];
       const AxisMap& axis = d == 0 ? map.u : map.v;
@@ -1939,8 +2015,9 @@ inline void extractPart(const TopoDS_Shape& shape, double linearTolerance, doubl
     BRepTools::UVBounds(face, box[0], box[1], box[2], box[3]);
     uint32_t flags = 0;
     if (face.Orientation() == TopAbs_REVERSED) flags |= kFlagReversed;
-    if (adaptor.IsUClosed()) flags |= kFlagClosedU;
-    if (adaptor.IsVClosed()) flags |= kFlagClosedV;
+    const std::array<bool, 2> closed = closedDirections(face, adaptor, box);
+    if (closed[0]) flags |= kFlagClosedU;
+    if (closed[1]) flags |= kFlagClosedV;
     // A face with no wire is bounded by its surface alone, as one with the
     // natural restriction is (a closed surface unified into one face, such
     // as a whole torus after ShapeUpgrade_UnifySameDomain).
@@ -2039,7 +2116,8 @@ inline void extractPart(const TopoDS_Shape& shape, double linearTolerance, doubl
         edgeOf.resize(curves.size(), static_cast<int>(loopEdges.size()) - 1);
         bool open = false;
         const LoopOutcome outcome =
-            conformLoop(curves, edgeOf, loopEdges, face, adaptor, map, box, joinTolerance, approximated, open, stats,
+            conformLoop(curves, edgeOf, loopEdges, face, adaptor, map, box, closed, joinTolerance, approximated, open,
+                        stats,
                         "face " + std::to_string(ordinal) + " loop " + std::to_string(loopCount));
         // A gap the kernel does not allow leaves the loop open (a boundary
         // with a hole in it); a loop that is real in 3D but below the
