@@ -125,6 +125,12 @@ A face with a cause keeps its words, so the sections stay tiled and the buffer d
 - **Fitted faces.** A face with no exact record gets a grid of bicubic patches in the kernel's parameter, flagged `fitted`. Its structure follows the geometry.
 - **Untrimmed faces.** An untrimmed face (`BRep_Tool::NaturalRestriction`, or a face with no wire) has no loops. A face with no wire is bounded by its surface alone: a closed surface that `ShapeUpgrade_UnifySameDomain` merged into one face, such as a whole torus, has none.
 - **Flags.** The per-face `fitted` and `approximatedTrims` flags and the per-part `closed` flag come from this writer and the kernel. Nothing is derived from edges.
+- **Closed directions.** The per-face `closedU` and `closedV` flags say that the face goes all the way round in that direction. They follow how the kernel built the face:
+  - one seam edge bounds the face on both sides, its two pcurves a whole turn apart; or
+  - the surface is periodic and the face's parameter box is one period wide, as for one turn of a thread, which ends on two different edges; or
+  - the face has no wire, and the two ends of its surface are one curve within the kernel's tolerance.
+
+  `IsUClosed()` and `IsVClosed()` are not used on a surface that is not periodic. On a rational B-spline they compare weights to one unit in the last place, so a full-turn fillet read closed or open with the rounding of its arithmetic. On an offset of a B-spline they always answer no.
 - **Seam edges.** A seam edge is closed on its one face (`BRep_Tool::IsClosed(edge, face)`). It is written with `faceB = NONE`, like a free edge: `NONE` covers both cases, and the buffer does not tell them apart.
 
 ### Patch-linear parameter
