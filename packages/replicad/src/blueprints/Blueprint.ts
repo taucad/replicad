@@ -32,6 +32,7 @@ import { DrawingInterface } from "./lib";
 import round5 from "../utils/round5";
 import { asSVG, viewbox } from "./svg";
 import { ocScope } from "../register";
+import { makePrivateCopy } from "../shapeFunctions/privateCopy";
 import { getSingleFace, SingleFace } from "../finders";
 
 /**
@@ -263,11 +264,13 @@ export default class Blueprint implements DrawingInterface {
       if (foundFace !== face) gc(foundFace);
       const hole = gc(this.subFace(foundFace, origin));
 
+      // The feature raises the tolerances of the shape it is given.
+      const input = gc(makePrivateCopy(shape.wrapped));
       const maker = gc(
         new oc.BRepFeat_MakeDPrism(
-          shape.wrapped,
+          input.shape,
           hole.wrapped,
-          foundFace.wrapped,
+          input.counterpart("face", foundFace.wrapped),
           draftAngle * DEG2RAD,
           0,
           false

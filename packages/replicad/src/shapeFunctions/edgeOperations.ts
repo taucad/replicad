@@ -7,6 +7,7 @@ import type {
 import { DEG2RAD } from "../constants.js";
 import { getOC } from "../oclib.js";
 import { ocScope, type Deletable } from "../register.js";
+import { makePrivateCopy } from "./privateCopy.js";
 import { unwrapShape, type ShapeInput } from "./shapeInput.js";
 import { iterTopo } from "./topology.js";
 
@@ -126,16 +127,18 @@ export function filletShape(
   const oc = getOC();
   const r = ocScope();
   try {
+    // The builder raises the tolerances of the shape it is given.
+    const input = r(makePrivateCopy(unwrapShape(shapeInput)));
     const builder = r(
       new oc.BRepFilletAPI_MakeFillet(
-        unwrapShape(shapeInput),
+        input.shape,
         oc.ChFi3d_FilletShape.ChFi3d_Rational
       )
     );
 
     let edgeCount = 0;
     for (const { radius, edge: edgeInput } of edges) {
-      const edge = unwrapShape(edgeInput);
+      const edge = input.counterpart("edge", unwrapShape(edgeInput));
       if (typeof radius === "number") {
         builder.Add(radius, edge);
       } else {
@@ -158,11 +161,13 @@ export function chamferShape(
   const oc = getOC();
   const r = ocScope();
   try {
-    const builder = r(new oc.BRepFilletAPI_MakeChamfer(unwrapShape(shapeInput)));
+    // The builder raises the tolerances of the shape it is given.
+    const input = r(makePrivateCopy(unwrapShape(shapeInput)));
+    const builder = r(new oc.BRepFilletAPI_MakeChamfer(input.shape));
 
     let edgeCount = 0;
     for (const config of edges) {
-      const edge = unwrapShape(config.edge);
+      const edge = input.counterpart("edge", unwrapShape(config.edge));
       if ("radius" in config) {
         builder.Add(config.radius, edge);
       } else if ("distances" in config) {
@@ -170,14 +175,14 @@ export function chamferShape(
           config.distances[0] ?? 1,
           config.distances[1] ?? 1,
           edge,
-          unwrapShape(config.face)
+          input.counterpart("face", unwrapShape(config.face))
         );
       } else {
         builder.AddDA(
           config.distance,
           config.angle * DEG2RAD,
           edge,
-          unwrapShape(config.face)
+          input.counterpart("face", unwrapShape(config.face))
         );
       }
       edgeCount += 1;
