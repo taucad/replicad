@@ -20,6 +20,7 @@ import { getOC } from "../oclib.js";
 import { ocScope } from "../register.js";
 import { unwrapShape, type ShapeInput } from "./shapeInput.js";
 import { iterTopo } from "./topology.js";
+import { cleanupShape, hasFragileFaces } from "./cleanup.js";
 
 export interface BooleanOperationOptions {
   optimisation?: "none" | "commonFace" | "sameFace";
@@ -217,28 +218,48 @@ const runBuilderBoolean = (
 const unwrapTools = (tools: Iterable<ShapeInput>): TopoDS_Shape[] =>
   Array.from(tools, (tool) => unwrapShape(tool));
 
+/**
+ * Runs a boolean, and the cleanup of its result when asked for.
+ *
+ * OpenCascade's own cleanup can lose a face on some surfaces. The faces of a
+ * result lie on the surfaces of its inputs, so only a boolean with such an
+ * input takes the checked cleanup.
+ */
+const runBoolean = (
+  operation: BooleanOperation,
+  shape: TopoDS_Shape,
+  tools: readonly TopoDS_Shape[],
+  { optimisation = "none", simplify = true }: BooleanOperationOptions
+): TopoDS_Shape => {
+  const checked = simplify && [shape, ...tools].some(hasFragileFaces);
+  const options = { optimisation, simplify: simplify && !checked };
+  const batch = getBooleanBatch();
+  const result = batch
+    ? runBooleanBatch(batch, operation, [shape], tools, options)
+    : runBuilderBoolean(operation, shape, tools, options);
+  if (!checked) return result;
+  try {
+    // The options of OpenCascade's cleanup of a boolean.
+    return cleanupShape(result, {
+      concatBSplines: true,
+      angularTolerance: 1e-3,
+    });
+  } finally {
+    result.delete();
+  }
+};
+
 /** Builds a raw shape by fusing two shapes. */
 export function fuseShapes(
   leftInput: ShapeInput,
   rightInput: ShapeInput,
-  { optimisation = "none", simplify = true }: BooleanOperationOptions = {}
+  options: BooleanOperationOptions = {}
 ): TopoDS_Shape {
-  const batch = getBooleanBatch();
-  if (batch) {
-    return runBooleanBatch(
-      batch,
-      "fuse",
-      [unwrapShape(leftInput)],
-      [unwrapShape(rightInput)],
-      { optimisation, simplify }
-    );
-  }
-
-  return runBuilderBoolean(
+  return runBoolean(
     "fuse",
     unwrapShape(leftInput),
     [unwrapShape(rightInput)],
-    { optimisation, simplify }
+    options
   );
 }
 
@@ -249,44 +270,25 @@ export function fuseShapes(
 export function fuseAllShapes(
   shapeInput: ShapeInput,
   othersInput: Iterable<ShapeInput>,
-  { optimisation = "none", simplify = true }: BooleanOperationOptions = {}
+  options: BooleanOperationOptions = {}
 ): TopoDS_Shape {
   const shape = unwrapShape(shapeInput);
   const others = unwrapTools(othersInput);
   if (others.length === 0) throw new Error("Cannot fuse an empty shape list");
-
-  const batch = getBooleanBatch();
-  if (batch) {
-    return runBooleanBatch(batch, "fuse", [shape], others, {
-      optimisation,
-      simplify,
-    });
-  }
-  return runBuilderBoolean("fuse", shape, others, { optimisation, simplify });
+  return runBoolean("fuse", shape, others, options);
 }
 
 /** Builds a raw shape by cutting a tool shape from another shape. */
 export function cutShape(
   shapeInput: ShapeInput,
   toolInput: ShapeInput,
-  { optimisation = "none", simplify = true }: BooleanOperationOptions = {}
+  options: BooleanOperationOptions = {}
 ): TopoDS_Shape {
-  const batch = getBooleanBatch();
-  if (batch) {
-    return runBooleanBatch(
-      batch,
-      "cut",
-      [unwrapShape(shapeInput)],
-      [unwrapShape(toolInput)],
-      { optimisation, simplify }
-    );
-  }
-
-  return runBuilderBoolean(
+  return runBoolean(
     "cut",
     unwrapShape(shapeInput),
     [unwrapShape(toolInput)],
-    { optimisation, simplify }
+    options
   );
 }
 
@@ -297,44 +299,25 @@ export function cutShape(
 export function cutAllShapes(
   shapeInput: ShapeInput,
   toolsInput: Iterable<ShapeInput>,
-  { optimisation = "none", simplify = true }: BooleanOperationOptions = {}
+  options: BooleanOperationOptions = {}
 ): TopoDS_Shape {
   const shape = unwrapShape(shapeInput);
   const tools = unwrapTools(toolsInput);
   if (tools.length === 0) throw new Error("Cannot cut an empty shape list");
-
-  const batch = getBooleanBatch();
-  if (batch) {
-    return runBooleanBatch(batch, "cut", [shape], tools, {
-      optimisation,
-      simplify,
-    });
-  }
-  return runBuilderBoolean("cut", shape, tools, { optimisation, simplify });
+  return runBoolean("cut", shape, tools, options);
 }
 
 /** Builds a raw shape containing the intersection of two shapes. */
 export function intersectShapes(
   leftInput: ShapeInput,
   rightInput: ShapeInput,
-  { optimisation = "none", simplify = true }: BooleanOperationOptions = {}
+  options: BooleanOperationOptions = {}
 ): TopoDS_Shape {
-  const batch = getBooleanBatch();
-  if (batch) {
-    return runBooleanBatch(
-      batch,
-      "common",
-      [unwrapShape(leftInput)],
-      [unwrapShape(rightInput)],
-      { optimisation, simplify }
-    );
-  }
-
-  return runBuilderBoolean(
+  return runBoolean(
     "common",
     unwrapShape(leftInput),
     [unwrapShape(rightInput)],
-    { optimisation, simplify }
+    options
   );
 }
 
@@ -342,8 +325,8 @@ export function intersectShapes(
  * Builds a raw shape containing the intersection of a shape with every one of
  * the provided shapes.
  *
- * With the native batch binding this runs as one boolean operation; otherwise
- * the shapes are intersected one after the other.
+ * With the native batch binding this runs as one native call; without it, or
+ * when the cleanup needs a check, the shapes are intersected one by one.
  */
 export function intersectAllShapes(
   shapeInput: ShapeInput,
@@ -355,14 +338,21 @@ export function intersectAllShapes(
   if (tools.length === 0)
     throw new Error("Cannot intersect with an empty shape list");
 
+  // The binding cleans up after every tool, so a loss could hide in the next.
   const batch = getBooleanBatch();
-  if (batch) return runBooleanBatch(batch, "common", [shape], tools, options);
+  const checked =
+    (options.simplify ?? true) && [shape, ...tools].some(hasFragileFaces);
+  if (batch && !checked)
+    return runBooleanBatch(batch, "common", [shape], tools, options);
 
   let result = intersectShapes(shape, tools[0], options);
   for (const tool of tools.slice(1)) {
     const previous = result;
-    result = intersectShapes(previous, tool, options);
-    previous.delete();
+    try {
+      result = intersectShapes(previous, tool, options);
+    } finally {
+      previous.delete();
+    }
   }
   return result;
 }

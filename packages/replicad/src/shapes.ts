@@ -42,6 +42,7 @@ import {
   pointOnFace,
   type FaceUVBounds,
 } from "./shapeFunctions/faceGeometry.js";
+import { cleanupShape } from "./shapeFunctions/cleanup.js";
 import {
   cutAllShapes,
   cutShape,
@@ -303,16 +304,9 @@ export class Shape<Type extends TopoDS_Shape> extends WrappingObj<Type> {
    * Simplifies the shape by removing unnecessary edges and faces
    */
   simplify(): this {
-    const oc = getOC();
-    const shapeUpgrader = new oc.ShapeUpgrade_UnifySameDomain(
-      this.wrapped,
-      true,
-      true,
-      false
+    const newShape = cast(
+      cleanupShape(this.wrapped, { concatBSplines: false })
     );
-    shapeUpgrader.Build();
-    const newShape = cast(shapeUpgrader.Shape());
-    shapeUpgrader.delete();
 
     if (this.constructor !== newShape.constructor)
       throw new Error("unexpected types mismatch");
