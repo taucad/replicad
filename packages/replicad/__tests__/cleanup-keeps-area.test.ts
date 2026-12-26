@@ -9,6 +9,7 @@ import {
   getOC,
   drawPointsInterpolation,
   makeBox,
+  makeCompound,
   makeCylinder,
   makeSphere,
   measureArea,
@@ -313,3 +314,14 @@ test.each(["fuse", "cut"] as const)(
     expectSame(blockWithBall(operation), blockWithBall(operation, RAW));
   }
 );
+
+test("a loose face beside a compound of solids is kept", () => {
+  const solids = makeCompound([
+    inTwoHalves(() => makeSphere(4)),
+    makeBox([20, 0, 0], [30, 10, 10]),
+  ]);
+  const loose = drawCircle(3).sketchOnPlane("XY", 50).face();
+  const shape = makeCompound([solids, loose]);
+  // One sphere, six sides of the box and the loose face.
+  expect(shape.simplify().faces.length).toBe(8);
+});

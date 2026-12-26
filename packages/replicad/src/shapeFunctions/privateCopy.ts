@@ -213,8 +213,11 @@ export const makePrivateCopy = (
 
   const childrenOf = (bare: TopoDS_Shape): TopoDS_Shape[] => {
     const children: TopoDS_Shape[] = [];
-    const count = bare.NbChildren();
-    for (const [find, avoid] of CHILDREN[topologyKind(bare)!]) {
+    const kind = topologyKind(bare)!;
+    // A compound inside a compound counts as one child, but is not found as
+    // one: its parts are.
+    const count = kind === "compound" ? Infinity : bare.NbChildren();
+    for (const [find, avoid] of CHILDREN[kind]) {
       if (children.length >= count) break;
       const explorer = new oc.TopExp_Explorer(
         bare,
