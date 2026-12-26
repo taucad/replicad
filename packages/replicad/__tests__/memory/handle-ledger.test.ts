@@ -347,6 +347,17 @@ const ledgerCases: Record<string, () => void> = {
     const raw = ring.cut(hole, { simplify: false });
     del(raw.simplify(), ring.cut(hole), raw, hole, ring, moved, section);
   },
+  // A shell leaves marks on its result, so that the copy needs a second look.
+  "shape.fillet/punchHole of a shelled box": () => {
+    const b = box();
+    const s = b.shell(-1, (f: any) => f.inPlane("XY", 10));
+    const circle = r.drawCircle(1);
+    del(
+      s.fillet(0.3, (e: any) => e.inPlane("XY", 0)),
+      circle.punchHole(s, (f: any) => f.inPlane("XY", 0))
+    );
+    del(circle, s, b);
+  },
   // The cleanup is tried again, or left out, when it throws.
   ...Object.fromEntries(
     [
@@ -527,6 +538,41 @@ const throwCases: Record<string, () => void> = {
     }
     del(b);
   },
+  "shape.fillet of a shelled box that fails": () => {
+    const b = box();
+    const s = b.shell(-1, (f: any) => f.inPlane("XY", 10));
+    try {
+      s.fillet(50);
+    } catch {
+      // expected
+    }
+    del(s, b);
+  },
+  // Each call of the copy that can fail, in turn.
+  ...Object.fromEntries(
+    [1, 20, 60].map((at) => [
+      `shape.fillet when call ${at} of its private copy throws`,
+      () => {
+        const b = box();
+        const { prototype } = getOC().TopoDS_Shape;
+        const emptyCopied = prototype.EmptyCopied;
+        let calls = 0;
+        prototype.EmptyCopied = function (this: typeof prototype) {
+          calls += 1;
+          if (calls === at) throw new Error("injected failure");
+          return emptyCopied.call(this);
+        };
+        try {
+          b.fillet(1, (e: any) => e.inDirection("Z"));
+        } catch {
+          // expected
+        } finally {
+          prototype.EmptyCopied = emptyCopied;
+        }
+        del(b);
+      },
+    ])
+  ),
   "shape.chamfer that selects nothing": () => {
     const b = box();
     try {

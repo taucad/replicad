@@ -6,12 +6,14 @@
  */
 import { describe, expect, test } from "vitest";
 import {
+  cast,
   deserializeShape,
   drawCircle,
   drawRectangle,
   getOC,
   loft,
   makeBaseBox,
+  makeCompound,
   makeCylinder,
   makeFace,
   makeSphere,
@@ -19,6 +21,8 @@ import {
   measureArea,
   measureVolume,
   sketchCircle,
+  weldShellsAndFaces,
+  type AnyShape,
   type Shape3D,
   type Wire,
 } from "../src/index";
@@ -207,6 +211,48 @@ describe("a result keeps the parts of its input that the operation left alone", 
     expect(rounded.chamfer(0.5, (e) => e.inList(rims)).faces.length).toBe(14);
   });
 
+  test("punchHole on a box that no operation made before", () => {
+    const box = makeBaseBox(40, 30, 12);
+    const { faces } = drawCircle(1.5).punchHole(box, (f) =>
+      f.inPlane("XY", 0)
+    ) as Shape3D;
+    const kept = box.faces.filter((face) =>
+      faces.some((other) => other.isSame(face))
+    );
+    expect(kept.length).toBe(4);
+  });
+
+  // A shell leaves its mark on some vertices and edges of its result.
+  const shelled = () =>
+    makeBaseBox(40, 30, 12).shell(-2, (f) => f.inPlane("XY", 12)) as Shape3D;
+  const afterShell: Record<string, [number, (shape: Shape3D) => Shape3D]> = {
+    fillet: [18, (s) => s.fillet(0.4, (e) => e.inPlane("XY", 0))],
+    chamfer: [18, (s) => s.chamfer(0.5, (e) => e.inPlane("XY", 0))],
+    shell: [22, (s) => s.shell(-0.4, (f) => f.inPlane("XY", 0))],
+    punchHole: [
+      21,
+      (s) => drawCircle(1).punchHole(s, (f) => f.inPlane("XY", 0)) as Shape3D,
+    ],
+  };
+  for (const [name, [count, run]] of Object.entries(afterShell))
+    test(`${name} after a shell`, () => {
+      const shape = shelled();
+      const text = shape.serialize();
+      const { faces } = run(shape);
+      const kept = shape.faces.filter((face) =>
+        faces.some((other) => other.isSame(face))
+      );
+      expect(kept.length).toBe(count);
+      if (name !== "punchHole") expect(shape.serialize()).toBe(text);
+    });
+
+  test("the rims of a hole in a shelled box, found before a fillet", () => {
+    const shape = shelled().cut(makeCylinder(2, 30, [0, 0, -5])) as Shape3D;
+    const rims = shape.edges.filter((edge) => edge.geomType === "CIRCLE");
+    const rounded = shape.fillet(1, (e) => e.inPlane("XY", 0).inDirection("X"));
+    expect(rounded.chamfer(0.4, (e) => e.inList(rims)).faces.length).toBe(36);
+  });
+
   test("on a shape that was meshed", () => {
     const shape = plateWithHoles();
     shape.mesh({ tolerance: 0.1, angularTolerance: 0.3 });
@@ -220,6 +266,70 @@ describe("a result keeps the parts of its input that the operation left alone", 
     const { faces } = roundCorners(shape);
     for (const hole of holesOf(shape))
       expect(faces.some((face) => face.isSame(hole))).toBe(true);
+  });
+});
+
+test("simplify leaves a shelled shape with a ball in two halves as it was", () => {
+  const half = () => makeBaseBox(40, 40, 40).translate(20, 0, -20) as Shape3D;
+  const raw = { simplify: false };
+  const ball = makeSphere(5)
+    .cut(half(), raw)
+    .fuse(makeSphere(5).intersect(half(), raw), raw);
+  const shape = makeCompound([
+    makeBaseBox(40, 30, 12).shell(-2, (f) => f.inPlane("XY", 12)),
+    ball.translate(0, 0, 40),
+  ]) as Shape3D;
+  const [before, volume] = [tolerances(shape), measureVolume(shape)];
+  const result = shape.simplify();
+  expect(tolerances(shape)).toEqual(before);
+  expect(measureVolume(shape)).toBe(volume);
+  expect(measureVolume(result)).toBeCloseTo(volume, 4);
+  const kept = shape.faces.filter((face) =>
+    result.faces.some((other) => other.isSame(face))
+  );
+  expect(kept.length).toBe(23);
+});
+
+describe("every part of a compound is in the result", () => {
+  const box = (x: number) => makeBaseBox(10, 8, 6).translate(x, 0, 0);
+  const pair = () => box(0).fuse(box(20));
+  const firstCorners = (shape: AnyShape) =>
+    (shape as Shape3D).fillet(1, (e) =>
+      e.inDirection("Z").inBox([-6, -6, -1], [6, 6, 10])
+    );
+
+  test("a sheet beside a compound of solids, after a fillet", () => {
+    const sheet = weldShellsAndFaces(box(40).faces.slice(0, 5));
+    const result = firstCorners(makeCompound([pair(), sheet]));
+    expect(result.faces.length).toBe(12 + 4 + 5);
+  });
+
+  test("a face beside a compound of solids, after punchHole", () => {
+    const face = makeFace(sketchCircle(3, { plane: "XY", origin: 20 }).wire);
+    const result = drawCircle(1).punchHole(makeCompound([pair(), face]), (f) =>
+      f.inPlane("XY", 6).inBox([-6, -6, -1], [6, 6, 10])
+    );
+    // The wall of the hole is in two halves.
+    expect(result.faces.length).toBe(12 + 2 + 1);
+  });
+
+  test("solids that form one CompSolid stay one", () => {
+    const oc = getOC();
+    const parts = oc.TopAbs_ShapeEnum;
+    const solids = new oc.TopoDS_CompSolid();
+    const builder = new oc.TopoDS_Builder();
+    builder.MakeCompSolid(solids);
+    for (const x of [0, 20]) builder.Add(solids, box(x).wrapped);
+    const result = drawCircle(1).punchHole(cast(solids), (f) =>
+      f.inPlane("XY", 6).inBox([-6, -6, -1], [6, 6, 10])
+    );
+    const explorer = new oc.TopExp_Explorer(
+      result.wrapped,
+      parts.TopAbs_COMPSOLID,
+      parts.TopAbs_SHAPE
+    );
+    expect(explorer.More()).toBe(true);
+    expect(result.faces.length).toBe(12 + 2);
   });
 });
 

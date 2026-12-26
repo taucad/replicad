@@ -9,7 +9,7 @@ import { HASH_CODE_MAX } from "../constants.js";
 import type { SimplePoint } from "../geom.js";
 import { getOC } from "../oclib.js";
 import { ocScope, type OcScope } from "../register.js";
-import { makePrivateCopy } from "./privateCopy.js";
+import { makePrivateCopyOfFaces } from "./privateCopy.js";
 import { downcast, iterTopo } from "./topology.js";
 
 export interface CleanupOptions {
@@ -309,11 +309,12 @@ const unify = (
 const unifyCopy = (
   shape: TopoDS_Shape,
   options: CleanupOptions,
+  fragile: readonly TopoDS_Face[],
   facesToKeep: readonly TopoDS_Face[]
 ): TopoDS_Shape => {
   const r = ocScope();
   try {
-    const input = r(makePrivateCopy(shape));
+    const input = r(makePrivateCopyOfFaces(shape, fragile));
     const faces = facesToKeep.map((face) => input.counterpart(face));
     return input.restoreOriginals(
       unify(input.counterpart(shape), options, faces)
@@ -353,6 +354,7 @@ export function cleanupShape(
           unifyCopy(
             shape,
             options,
+            fragile.map(({ face }) => face),
             facesToKeep.map(({ face }) => face)
           )
         );

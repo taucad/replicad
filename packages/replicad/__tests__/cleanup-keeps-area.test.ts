@@ -289,6 +289,24 @@ test.each(["round", "spline"] as const)(
   }
 );
 
+test("the check copies only what touches the surface it checks", () => {
+  const holes = Array.from({ length: 25 }, (_, i) =>
+    makeCylinder(1, 20, [(i % 5) * 5 + 2.5, Math.floor(i / 5) * 5 + 2.5, -5])
+  );
+  const large = makeBox([0, 0, 0], [25, 25, 5]).cutAll(holes);
+  const sphere = inTwoHalves(() => makeSphere(4)).translate(0, 0, 30);
+  const { prototype } = getOC().TopoDS_Shape;
+  const emptyCopied = vi.spyOn(prototype, "EmptyCopied");
+  try {
+    expect(large.fuse(sphere).faces.length).toBe(32);
+    // The sphere has about 20 parts, the plate 31 faces and 87 edges.
+    expect(emptyCopied.mock.calls.length).toBeGreaterThan(0);
+    expect(emptyCopied.mock.calls.length).toBeLessThan(100);
+  } finally {
+    emptyCopied.mockRestore();
+  }
+});
+
 test("a ring that comes out right is merged beside one that does not", () => {
   const good = () => ring().fuse(bar(0), RAW).translate(0, 0, 100);
   const bad = () => ring().fuse(bar(10), RAW);

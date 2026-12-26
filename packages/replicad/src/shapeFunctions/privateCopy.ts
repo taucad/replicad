@@ -1,4 +1,8 @@
-import type { OpenCascadeInstance, TopoDS_Shape } from "replicad-opencascadejs";
+import type {
+  OpenCascadeInstance,
+  TopoDS_Face,
+  TopoDS_Shape,
+} from "replicad-opencascadejs";
 
 import { HASH_CODE_MAX } from "../constants.js";
 import { getOC } from "../oclib.js";
@@ -49,7 +53,8 @@ const CHILDREN: Record<
   ],
   solidCompound: [["TopAbs_SOLID", "TopAbs_SHAPE"]],
   compound: [
-    ["TopAbs_SOLID", "TopAbs_SHAPE"],
+    ["TopAbs_COMPSOLID", "TopAbs_SHAPE"],
+    ["TopAbs_SOLID", "TopAbs_COMPSOLID"],
     ["TopAbs_SHELL", "TopAbs_SOLID"],
     ["TopAbs_FACE", "TopAbs_SHELL"],
     ["TopAbs_WIRE", "TopAbs_FACE"],
@@ -151,12 +156,30 @@ const roundTrip = (shape: TopoDS_Shape): TopoDS_Shape => {
  */
 export const makePrivateCopy = (
   ...originals: readonly TopoDS_Shape[]
+): PrivateCopy => copyShapes(originals);
+
+/**
+ * A private copy for an algorithm that writes only to these faces: all else,
+ * but for what contains a part of them, is the original itself. On a large
+ * shape this takes much less time than a copy of everything.
+ */
+export const makePrivateCopyOfFaces = (
+  original: TopoDS_Shape,
+  faces: readonly TopoDS_Face[]
+): PrivateCopy => copyShapes([original], faces);
+
+const copyShapes = (
+  originals: readonly TopoDS_Shape[],
+  reachedFaces?: readonly TopoDS_Face[]
 ): PrivateCopy => {
   const oc = getOC();
   const r = ocScope();
   const noLocation = r(new oc.TopLoc_Location());
   const builder = r(new oc.TopoDS_Builder());
   const { TopAbs_FORWARD } = oc.TopAbs_Orientation;
+
+  const hashOf = (shape: TopoDS_Shape): number =>
+    oc.ReplicadShapeHasher.HashCode(shape, HASH_CODE_MAX);
 
   type Entry = { bare: TopoDS_Shape; other: TopoDS_Shape };
   /**
@@ -166,19 +189,26 @@ export const makePrivateCopy = (
   class Exchange {
     private readonly entries = new Map<number, Entry[]>();
 
-    find(shape: TopoDS_Shape): Entry | undefined {
-      return this.entries
-        .get(oc.ReplicadShapeHasher.HashCode(shape, HASH_CODE_MAX))
-        ?.find(({ bare }) => bare.IsSame(shape));
+    find(shape: TopoDS_Shape, hash = hashOf(shape)): Entry | undefined {
+      return this.entries.get(hash)?.find(({ bare }) => bare.IsSame(shape));
     }
 
-    add(bare: TopoDS_Shape, other: TopoDS_Shape): Entry {
+    /** Whether this shape is known to stand for itself. */
+    isItself(shape: TopoDS_Shape): boolean {
+      const entry = this.find(shape);
+      return !!entry && entry.other === entry.bare;
+    }
+
+    add(bare: TopoDS_Shape, other: TopoDS_Shape, hash = hashOf(bare)): Entry {
       const entry = { bare, other };
-      const hash = oc.ReplicadShapeHasher.HashCode(bare, HASH_CODE_MAX);
       const bucket = this.entries.get(hash);
       if (bucket) bucket.push(entry);
       else this.entries.set(hash, [entry]);
       return entry;
+    }
+
+    all(): Entry[] {
+      return Array.from(this.entries.values()).flat();
     }
 
     /** The other shape at the place of this one, or this one if unknown. */
@@ -186,7 +216,8 @@ export const makePrivateCopy = (
       shape: TopoDS_Shape,
       make?: (bare: TopoDS_Shape) => TopoDS_Shape
     ): TopoDS_Shape {
-      let entry = this.find(shape);
+      const hash = hashOf(shape);
+      let entry = this.find(shape, hash);
       let isLocated = false;
       if (!entry) {
         // Most sub shapes have no location, so only a new one comes here.
@@ -196,7 +227,8 @@ export const makePrivateCopy = (
         if (isLocated) entry = this.find(bare);
         if (!entry) {
           if (!make) return shape;
-          entry = this.add(bare, make(bare));
+          const other = make(bare);
+          entry = this.add(bare, other, isLocated ? undefined : hash);
         }
       }
       if (entry.other === entry.bare) return shape;
@@ -214,6 +246,7 @@ export const makePrivateCopy = (
   const childrenOf = (bare: TopoDS_Shape): TopoDS_Shape[] => {
     const children: TopoDS_Shape[] = [];
     const kind = topologyKind(bare)!;
+    if (kind === "vertex") return children;
     // A compound inside a compound counts as one child, but is not found as
     // one: its parts are.
     const count = kind === "compound" ? Infinity : bare.NbChildren();
@@ -224,30 +257,47 @@ export const makePrivateCopy = (
         oc.TopAbs_ShapeEnum[find],
         oc.TopAbs_ShapeEnum[avoid]
       );
-      for (; explorer.More(); explorer.Next())
+      while (children.length < count && explorer.More()) {
         children.push(r(explorer.Current()));
+        explorer.Next();
+      }
       explorer.delete();
     }
     return children;
   };
 
   let flags: typeof FLAG_SETS[number] = FLAG_SETS[0];
-  /** A new `TShape` with the geometry of `bare` and other children. */
+  /**
+   * A new `TShape` with the geometry of `bare` and other children. Those that
+   * are originals stay as they are: `Add` clears a flag that a shell leaves on.
+   */
   const rebuilt = (
     bare: TopoDS_Shape,
-    children: readonly TopoDS_Shape[]
+    children: readonly TopoDS_Shape[],
+    ownChildren: readonly TopoDS_Shape[]
   ): TopoDS_Shape => {
+    const free = ownChildren.filter((child) => child.Free());
     const copy = r(bare.EmptyCopied());
     for (const child of children) builder.Add(copy, child);
+    for (const child of free) child.Free(true);
     for (const flag of flags) copy[flag](bare[flag]());
     return copy;
   };
 
   let copies = new Exchange();
   let sources = new Exchange();
+  /** The faces an algorithm writes to, with their edges and vertices. */
+  const reached = reachedFaces && new Exchange();
+
+  /** Whether a sub shape goes into the copy as it is, if its children do. */
+  let staysAsItIs: (bare: TopoDS_Shape) => boolean;
   const copyOf = (whole: TopoDS_Shape): TopoDS_Shape =>
     copies.replace(whole, (bare) => {
-      const copy = rebuilt(bare, childrenOf(bare).map(copyOf));
+      const children = childrenOf(bare);
+      const copied = children.map(copyOf);
+      const own = copied.filter((child, i) => child === children[i]);
+      if (own.length === children.length && staysAsItIs(bare)) return bare;
+      const copy = rebuilt(bare, copied, own);
       sources.add(copy, bare);
       return copy;
     });
@@ -261,19 +311,63 @@ export const makePrivateCopy = (
       .map(contentOf)
       .join("\n");
 
+  const hasInnerVertex = (shape: TopoDS_Shape): boolean => {
+    const { TopAbs_REVERSED } = oc.TopAbs_Orientation;
+    const { TopAbs_VERTEX, TopAbs_SHAPE } = oc.TopAbs_ShapeEnum;
+    const explorer = r(
+      new oc.TopExp_Explorer(shape, TopAbs_VERTEX, TopAbs_SHAPE)
+    );
+    for (; explorer.More(); explorer.Next()) {
+      const orientation = r(explorer.Current()).Orientation();
+      if (orientation !== TopAbs_FORWARD && orientation !== TopAbs_REVERSED)
+        return true;
+    }
+    return false;
+  };
+
+  /** The content of `written` before the operation. */
   let expected = "";
   let written: TopoDS_Shape[] = [];
+  const copyWith = (stays: typeof staysAsItIs): TopoDS_Shape[] => {
+    copies = new Exchange();
+    sources = new Exchange();
+    staysAsItIs = stays;
+    const all = originals.map((original) => {
+      const copy = copyOf(original);
+      copy.Free(original.Free());
+      return copy;
+    });
+    if (flags !== FLAG_SETS[0])
+      for (const { bare: copy, other: source } of sources.all())
+        copy.Free(source.Free());
+    return all;
+  };
   const copyOriginals = (): void => {
-    expected = contentOfAll(originals);
+    for (const face of reachedFaces ?? [])
+      for (const kind of ["face", "edge", "vertex"] as const)
+        for (const item of iterTopo(face, kind))
+          reached?.replace(r(item), (bare) => bare);
+
+    const content = contentOfAll(originals);
     for (flags of FLAG_SETS) {
-      copies = new Exchange();
-      sources = new Exchange();
-      written = originals.map((original) => {
-        const copy = copyOf(original);
-        copy.Free(original.Free());
-        return copy;
-      });
-      if (contentOfAll(written) === expected) return;
+      written = copyWith((bare) => !!reached && !reached.find(bare));
+      expected = contentOfAll(written);
+      if (expected === content) return;
+    }
+
+    // A shell stores on each vertex its place on the edges that end there. The
+    // bindings cannot copy that, but the edges say it as well. So a copy is good
+    // when it is right but for the vertices, unless one is inside an edge or a
+    // face, where nothing else gives its place.
+    if (!originals.some(hasInnerVertex)) {
+      const [copied, copiedFrom] = [copies, sources];
+      const withOwnVertices = copyWith(
+        (bare) => topologyKind(bare) === "vertex" || copied.isItself(bare)
+      );
+      if (contentOfAll(withOwnVertices) === content) {
+        [copies, sources] = [copied, copiedFrom];
+        return;
+      }
     }
 
     // The bindings cannot copy everything a shape from a file may hold, such as
@@ -332,6 +426,7 @@ export const makePrivateCopy = (
       const restored = new Exchange();
       const restore = (item: TopoDS_Shape): TopoDS_Shape =>
         restored.replace(item, (bare) => {
+          if (reached && copies.isItself(bare)) return bare;
           const source = sources.find(bare)?.other;
           if (source && nothingWritten) return source;
           const children = childrenOf(bare);
@@ -346,7 +441,7 @@ export const makePrivateCopy = (
           }
           return kept.every((child, i) => child === children[i])
             ? bare
-            : rebuilt(bare, kept);
+            : rebuilt(bare, kept, kept);
         });
       return downcast(restore(result)) as Shape;
     },

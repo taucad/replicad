@@ -18,6 +18,7 @@ import {
 import { makePlane } from "../geomHelpers.js";
 import { getOC } from "../oclib.js";
 import { ocScope } from "../register.js";
+import { storeCurvesOnPlanes } from "./planeCurves.js";
 import { makePrivateCopy } from "./privateCopy.js";
 import { unwrapShape, type ShapeInput } from "./shapeInput.js";
 import { iterTopo } from "./topology.js";
@@ -150,28 +151,6 @@ const makeNCollection_List_TopoDS_Shape = (shapes: readonly TopoDS_Shape[]): NCo
  * operation on such a shape gives another result.
  */
 const NON_DESTRUCTIVE = true;
-
-/**
- * Stores, on each edge of a planar face, its curve in that plane.
- *
- * A boolean that may write to its input does this itself; one that may not
- * leaves every later algorithm to compute these curves on each access, which
- * makes a fillet on a plate with 100 holes five times slower. An edge shared
- * with the input gets the curve too: it is the value OpenCascade would compute.
- */
-const storeCurvesOnPlanes = <Result extends TopoDS_Shape>(
-  shape: Result
-): Result => {
-  const oc = getOC();
-  for (const face of iterTopo(shape, "face")) {
-    for (const edge of iterTopo(face, "edge")) {
-      oc.BRepLib.BuildPCurveForEdgeOnPlane(edge, face);
-      edge.delete();
-    }
-    face.delete();
-  }
-  return shape;
-};
 
 const runBooleanBatch = (
   batch: BooleanBatchApi,
