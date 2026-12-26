@@ -487,6 +487,51 @@ const throwCases: Record<string, () => void> = {
     }
     del(wire, sketch, drawing);
   },
+  "shape.fillet that fails": () => {
+    const b = box();
+    try {
+      b.fillet(50);
+    } catch {
+      // expected
+    }
+    del(b);
+  },
+  "shape.chamfer that selects nothing": () => {
+    const b = box();
+    try {
+      b.chamfer(1, (e: any) => e.inPlane("XY", 99));
+    } catch {
+      // expected
+    }
+    del(b);
+  },
+  "makeFace of a wire that is not planar": () => {
+    const points = [
+      [0, 0, 0],
+      [10, 0, 0],
+      [10, 10, 5],
+      [0, 10, 0],
+    ];
+    const edges = points.map((p, i) => r.makeLine(p, points[(i + 1) % 4]));
+    const wire = r.assembleWire(edges);
+    try {
+      r.makeFace(wire);
+    } catch {
+      // expected
+    }
+    del(wire, edges);
+  },
+  "loft of an open and a closed wire": () => {
+    const sketch = r.sketchCircle(5);
+    const edge = r.makeLine([0, 0, 10], [5, 0, 10]);
+    const open = r.assembleWire([edge]);
+    try {
+      r.loft([sketch.wire, open]);
+    } catch {
+      // expected
+    }
+    del(sketch, open, edge);
+  },
   "Finder.find({ unique }) that fails": () => {
     const b = box();
     const finder = new r.EdgeFinder().inDirection("Z");

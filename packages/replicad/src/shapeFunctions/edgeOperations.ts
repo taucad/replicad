@@ -7,6 +7,7 @@ import type {
 import { DEG2RAD } from "../constants.js";
 import { getOC } from "../oclib.js";
 import { ocScope, type Deletable } from "../register.js";
+import { makePrivateCopy } from "./privateCopy.js";
 import { unwrapShape, type ShapeInput } from "./shapeInput.js";
 import { iterTopo } from "./topology.js";
 
@@ -126,16 +127,19 @@ export function filletShape(
   const oc = getOC();
   const r = ocScope();
   try {
+    // The builder raises the tolerances of the shape it is given.
+    const shape = unwrapShape(shapeInput);
+    const input = r(makePrivateCopy(shape));
     const builder = r(
       new oc.BRepFilletAPI_MakeFillet(
-        unwrapShape(shapeInput),
+        input.counterpart(shape),
         oc.ChFi3d_FilletShape.ChFi3d_Rational
       )
     );
 
     let edgeCount = 0;
     for (const { radius, edge: edgeInput } of edges) {
-      const edge = unwrapShape(edgeInput);
+      const edge = input.counterpart(unwrapShape(edgeInput));
       if (typeof radius === "number") {
         builder.Add(radius, edge);
       } else {
@@ -145,7 +149,7 @@ export function filletShape(
     }
 
     if (!edgeCount) throw new Error("Could not fillet, no edge was selected");
-    return builder.Shape();
+    return input.restoreOriginals(builder.Shape());
   } finally {
     r.dispose();
   }
@@ -158,11 +162,14 @@ export function chamferShape(
   const oc = getOC();
   const r = ocScope();
   try {
-    const builder = r(new oc.BRepFilletAPI_MakeChamfer(unwrapShape(shapeInput)));
+    // The builder raises the tolerances of the shape it is given.
+    const shape = unwrapShape(shapeInput);
+    const input = r(makePrivateCopy(shape));
+    const builder = r(new oc.BRepFilletAPI_MakeChamfer(input.counterpart(shape)));
 
     let edgeCount = 0;
     for (const config of edges) {
-      const edge = unwrapShape(config.edge);
+      const edge = input.counterpart(unwrapShape(config.edge));
       if ("radius" in config) {
         builder.Add(config.radius, edge);
       } else if ("distances" in config) {
@@ -170,21 +177,21 @@ export function chamferShape(
           config.distances[0] ?? 1,
           config.distances[1] ?? 1,
           edge,
-          unwrapShape(config.face)
+          input.counterpart(unwrapShape(config.face))
         );
       } else {
         builder.AddDA(
           config.distance,
           config.angle * DEG2RAD,
           edge,
-          unwrapShape(config.face)
+          input.counterpart(unwrapShape(config.face))
         );
       }
       edgeCount += 1;
     }
 
     if (!edgeCount) throw new Error("Could not chamfer, no edge was selected");
-    return builder.Shape();
+    return input.restoreOriginals(builder.Shape());
   } finally {
     r.dispose();
   }
