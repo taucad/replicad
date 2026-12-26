@@ -19,6 +19,9 @@ import {
   type HandleLedger,
 } from "../support/handleLedger";
 
+// Each case runs five times: a boolean on a ring can pass 5 s on a busy machine.
+vi.setConfig({ testTimeout: 30_000 });
+
 const WARM_UP = 2;
 const ITERATIONS = 3;
 
@@ -311,6 +314,70 @@ const ledgerCases: Record<string, () => void> = {
   },
   // Upstream 1.2: boolean options, shape finders, extrudeUntil, named revolve
   // axes and the 2D boolean fixes.
+  // Shapes that the cleanup checks, and that OpenCascade's own cleanup breaks.
+  "shape.fuse/simplify of a ring": () => {
+    const circle = r.drawCircle(7);
+    const moved = circle.translate(53, 0);
+    const ring = moved.sketchOnPlane("XZ").revolve();
+    const bar = r
+      .makeCylinder(4.5, 53, [0, 0, 0], [1, 0, 0])
+      .rotate(10, [0, 0, 0], [0, 0, 1]);
+    const raw = ring.fuse(bar, { simplify: false });
+    del(raw.simplify(), ring.fuse(bar));
+    del(raw, bar, ring, moved, circle);
+  },
+  "shape.cut/simplify of a sphere": () => {
+    const s = r.makeSphere(5);
+    const c = r.makeCylinder(1, 20);
+    const raw = s.cut(c, { simplify: false });
+    del(raw.simplify(), s.cut(c), raw, s, c);
+  },
+  "shape.cut/simplify of a spline ring": () => {
+    const points = [
+      [6, 0],
+      [0.6, 4.8],
+      [-6, 0.6],
+      [0, -4.2],
+      [6, 0],
+    ];
+    const section = r.drawPointsInterpolation(points, {}, { closeShape: true });
+    const moved = section.translate(20, 0);
+    const ring = moved.sketchOnPlane("XZ").revolve();
+    const hole = r.makeSphere(1.2).translate(-15.5, 3, 2.5);
+    const raw = ring.cut(hole, { simplify: false });
+    del(raw.simplify(), ring.cut(hole), raw, hole, ring, moved, section);
+  },
+  // The cleanup is tried again, or left out, when it throws.
+  ...Object.fromEntries(
+    [
+      { at: "the first cleanup", fails: [1] },
+      { at: "every cleanup", fails: [1, 2] },
+    ].map(({ at, fails }) => [
+      `shape.fuse of a ring when ${at} throws`,
+      () => {
+        const circle = r.drawCircle(7);
+        const moved = circle.translate(53, 0);
+        const ring = moved.sketchOnPlane("XZ").revolve();
+        const bar = r
+          .makeCylinder(4.5, 53, [0, 0, 0], [1, 0, 0])
+          .rotate(10, [0, 0, 0], [0, 0, 1]);
+        const { prototype } = getOC().ShapeUpgrade_UnifySameDomain;
+        const build = prototype.Build;
+        let calls = 0;
+        prototype.Build = function (this: typeof prototype) {
+          calls += 1;
+          if (fails.includes(calls)) throw new Error("injected failure");
+          build.call(this);
+        };
+        try {
+          del(ring.fuse(bar));
+        } finally {
+          prototype.Build = build;
+        }
+        del(bar, ring, moved, circle);
+      },
+    ])
+  ),
   "shape.fuse/cut/intersect(simplify: false)": () => {
     const b = box();
     const c = r.makeCylinder(3, 20);
@@ -450,6 +517,51 @@ const throwCases: Record<string, () => void> = {
       // expected
     }
     del(wire, sketch, drawing);
+  },
+  "shape.fillet that fails": () => {
+    const b = box();
+    try {
+      b.fillet(50);
+    } catch {
+      // expected
+    }
+    del(b);
+  },
+  "shape.chamfer that selects nothing": () => {
+    const b = box();
+    try {
+      b.chamfer(1, (e: any) => e.inPlane("XY", 99));
+    } catch {
+      // expected
+    }
+    del(b);
+  },
+  "makeFace of a wire that is not planar": () => {
+    const points = [
+      [0, 0, 0],
+      [10, 0, 0],
+      [10, 10, 5],
+      [0, 10, 0],
+    ];
+    const edges = points.map((p, i) => r.makeLine(p, points[(i + 1) % 4]));
+    const wire = r.assembleWire(edges);
+    try {
+      r.makeFace(wire);
+    } catch {
+      // expected
+    }
+    del(wire, edges);
+  },
+  "loft of an open and a closed wire": () => {
+    const sketch = r.sketchCircle(5);
+    const edge = r.makeLine([0, 0, 10], [5, 0, 10]);
+    const open = r.assembleWire([edge]);
+    try {
+      r.loft([sketch.wire, open]);
+    } catch {
+      // expected
+    }
+    del(sketch, open, edge);
   },
   "Finder.find({ unique }) that fails": () => {
     const b = box();

@@ -18,8 +18,10 @@ import {
 import { makePlane } from "../geomHelpers.js";
 import { getOC } from "../oclib.js";
 import { ocScope } from "../register.js";
+import { makePrivateCopy } from "./privateCopy.js";
 import { unwrapShape, type ShapeInput } from "./shapeInput.js";
 import { iterTopo } from "./topology.js";
+import { cleanupShape, hasFragileFaces } from "./cleanup.js";
 
 export interface BooleanOperationOptions {
   optimisation?: "none" | "commonFace" | "sameFace";
@@ -141,6 +143,36 @@ const makeNCollection_List_TopoDS_Shape = (shapes: readonly TopoDS_Shape[]): NCo
   return list;
 };
 
+/**
+ * Booleans leave their inputs as they were: by default OpenCascade raises the
+ * tolerances of the input in place, and with them those of every shape that
+ * shares a part of it (a `clone()`, an earlier result), so that a later
+ * operation on such a shape gives another result.
+ */
+const NON_DESTRUCTIVE = true;
+
+/**
+ * Stores, on each edge of a planar face, its curve in that plane.
+ *
+ * A boolean that may write to its input does this itself; one that may not
+ * leaves every later algorithm to compute these curves on each access, which
+ * makes a fillet on a plate with 100 holes five times slower. An edge shared
+ * with the input gets the curve too: it is the value OpenCascade would compute.
+ */
+const storeCurvesOnPlanes = <Result extends TopoDS_Shape>(
+  shape: Result
+): Result => {
+  const oc = getOC();
+  for (const face of iterTopo(shape, "face")) {
+    for (const edge of iterTopo(face, "edge")) {
+      oc.BRepLib.BuildPCurveForEdgeOnPlane(edge, face);
+      edge.delete();
+    }
+    face.delete();
+  }
+  return shape;
+};
+
 const runBooleanBatch = (
   batch: BooleanBatchApi,
   operation: BooleanOperation,
@@ -156,10 +188,10 @@ const runBooleanBatch = (
     const glue = glueOption(optimisation);
     const result =
       operation === "fuse"
-        ? batch.Fuse(allShapesList, false, glue, simplify, 1e-3, 0)
+        ? batch.Fuse(allShapesList, NON_DESTRUCTIVE, glue, simplify, 1e-3, 0)
         : operation === "cut"
-        ? batch.Cut(argumentsList, toolsList, false, glue, simplify, 1e-3, 0)
-        : batch.Common(allShapesList, false, glue, simplify, 1e-3, 0);
+        ? batch.Cut(argumentsList, toolsList, NON_DESTRUCTIVE, glue, simplify, 1e-3, 0)
+        : batch.Common(allShapesList, NON_DESTRUCTIVE, glue, simplify, 1e-3, 0);
 
     try {
       if (!result.IsDone() || result.HasErrors()) {
@@ -205,6 +237,7 @@ const runBuilderBoolean = (
 
     builder.SetArguments(argumentsList);
     builder.SetTools(toolsList);
+    builder.SetNonDestructive(NON_DESTRUCTIVE);
     configureGlue(builder, optimisation);
     builder.Build();
     if (simplify) builder.SimplifyResult(true, true, 1e-3);
@@ -217,28 +250,48 @@ const runBuilderBoolean = (
 const unwrapTools = (tools: Iterable<ShapeInput>): TopoDS_Shape[] =>
   Array.from(tools, (tool) => unwrapShape(tool));
 
+/**
+ * Runs a boolean, and the cleanup of its result when asked for.
+ *
+ * OpenCascade's own cleanup can lose a face on some surfaces. The faces of a
+ * result lie on the surfaces of its inputs, so only a boolean with such an
+ * input takes the checked cleanup.
+ */
+const runBoolean = (
+  operation: BooleanOperation,
+  shape: TopoDS_Shape,
+  tools: readonly TopoDS_Shape[],
+  { optimisation = "none", simplify = true }: BooleanOperationOptions
+): TopoDS_Shape => {
+  const checked = simplify && [shape, ...tools].some(hasFragileFaces);
+  const options = { optimisation, simplify: simplify && !checked };
+  const batch = getBooleanBatch();
+  const result = batch
+    ? runBooleanBatch(batch, operation, [shape], tools, options)
+    : runBuilderBoolean(operation, shape, tools, options);
+  if (!checked) return storeCurvesOnPlanes(result);
+  try {
+    // The options of OpenCascade's cleanup of a boolean. A plane it merges is a
+    // new one, so the curves are stored after it.
+    return storeCurvesOnPlanes(
+      cleanupShape(result, { concatBSplines: true, angularTolerance: 1e-3 })
+    );
+  } finally {
+    result.delete();
+  }
+};
+
 /** Builds a raw shape by fusing two shapes. */
 export function fuseShapes(
   leftInput: ShapeInput,
   rightInput: ShapeInput,
-  { optimisation = "none", simplify = true }: BooleanOperationOptions = {}
+  options: BooleanOperationOptions = {}
 ): TopoDS_Shape {
-  const batch = getBooleanBatch();
-  if (batch) {
-    return runBooleanBatch(
-      batch,
-      "fuse",
-      [unwrapShape(leftInput)],
-      [unwrapShape(rightInput)],
-      { optimisation, simplify }
-    );
-  }
-
-  return runBuilderBoolean(
+  return runBoolean(
     "fuse",
     unwrapShape(leftInput),
     [unwrapShape(rightInput)],
-    { optimisation, simplify }
+    options
   );
 }
 
@@ -249,44 +302,25 @@ export function fuseShapes(
 export function fuseAllShapes(
   shapeInput: ShapeInput,
   othersInput: Iterable<ShapeInput>,
-  { optimisation = "none", simplify = true }: BooleanOperationOptions = {}
+  options: BooleanOperationOptions = {}
 ): TopoDS_Shape {
   const shape = unwrapShape(shapeInput);
   const others = unwrapTools(othersInput);
   if (others.length === 0) throw new Error("Cannot fuse an empty shape list");
-
-  const batch = getBooleanBatch();
-  if (batch) {
-    return runBooleanBatch(batch, "fuse", [shape], others, {
-      optimisation,
-      simplify,
-    });
-  }
-  return runBuilderBoolean("fuse", shape, others, { optimisation, simplify });
+  return runBoolean("fuse", shape, others, options);
 }
 
 /** Builds a raw shape by cutting a tool shape from another shape. */
 export function cutShape(
   shapeInput: ShapeInput,
   toolInput: ShapeInput,
-  { optimisation = "none", simplify = true }: BooleanOperationOptions = {}
+  options: BooleanOperationOptions = {}
 ): TopoDS_Shape {
-  const batch = getBooleanBatch();
-  if (batch) {
-    return runBooleanBatch(
-      batch,
-      "cut",
-      [unwrapShape(shapeInput)],
-      [unwrapShape(toolInput)],
-      { optimisation, simplify }
-    );
-  }
-
-  return runBuilderBoolean(
+  return runBoolean(
     "cut",
     unwrapShape(shapeInput),
     [unwrapShape(toolInput)],
-    { optimisation, simplify }
+    options
   );
 }
 
@@ -297,44 +331,25 @@ export function cutShape(
 export function cutAllShapes(
   shapeInput: ShapeInput,
   toolsInput: Iterable<ShapeInput>,
-  { optimisation = "none", simplify = true }: BooleanOperationOptions = {}
+  options: BooleanOperationOptions = {}
 ): TopoDS_Shape {
   const shape = unwrapShape(shapeInput);
   const tools = unwrapTools(toolsInput);
   if (tools.length === 0) throw new Error("Cannot cut an empty shape list");
-
-  const batch = getBooleanBatch();
-  if (batch) {
-    return runBooleanBatch(batch, "cut", [shape], tools, {
-      optimisation,
-      simplify,
-    });
-  }
-  return runBuilderBoolean("cut", shape, tools, { optimisation, simplify });
+  return runBoolean("cut", shape, tools, options);
 }
 
 /** Builds a raw shape containing the intersection of two shapes. */
 export function intersectShapes(
   leftInput: ShapeInput,
   rightInput: ShapeInput,
-  { optimisation = "none", simplify = true }: BooleanOperationOptions = {}
+  options: BooleanOperationOptions = {}
 ): TopoDS_Shape {
-  const batch = getBooleanBatch();
-  if (batch) {
-    return runBooleanBatch(
-      batch,
-      "common",
-      [unwrapShape(leftInput)],
-      [unwrapShape(rightInput)],
-      { optimisation, simplify }
-    );
-  }
-
-  return runBuilderBoolean(
+  return runBoolean(
     "common",
     unwrapShape(leftInput),
     [unwrapShape(rightInput)],
-    { optimisation, simplify }
+    options
   );
 }
 
@@ -342,8 +357,8 @@ export function intersectShapes(
  * Builds a raw shape containing the intersection of a shape with every one of
  * the provided shapes.
  *
- * With the native batch binding this runs as one boolean operation; otherwise
- * the shapes are intersected one after the other.
+ * With the native batch binding this runs as one native call; without it, or
+ * when the cleanup needs a check, the shapes are intersected one by one.
  */
 export function intersectAllShapes(
   shapeInput: ShapeInput,
@@ -355,14 +370,23 @@ export function intersectAllShapes(
   if (tools.length === 0)
     throw new Error("Cannot intersect with an empty shape list");
 
+  // The binding cleans up after every tool, so a loss could hide in the next.
   const batch = getBooleanBatch();
-  if (batch) return runBooleanBatch(batch, "common", [shape], tools, options);
+  const checked =
+    (options.simplify ?? true) && [shape, ...tools].some(hasFragileFaces);
+  if (batch && !checked)
+    return storeCurvesOnPlanes(
+      runBooleanBatch(batch, "common", [shape], tools, options)
+    );
 
   let result = intersectShapes(shape, tools[0], options);
   for (const tool of tools.slice(1)) {
     const previous = result;
-    result = intersectShapes(previous, tool, options);
-    previous.delete();
+    try {
+      result = intersectShapes(previous, tool, options);
+    } finally {
+      previous.delete();
+    }
   }
   return result;
 }
@@ -412,13 +436,14 @@ export function splitShape(
     const builder = r(new oc.BRepAlgoAPI_Splitter());
     builder.SetArguments(argumentsList);
     builder.SetTools(toolsList);
+    builder.SetNonDestructive(NON_DESTRUCTIVE);
     builder.Build();
     if (builder.HasErrors()) throw new Error("Could not split shape with plane");
 
     // Splitter.Shape() contains the split arguments but not the tools. We only
     // expose solid results; section edges, faces, shells, and other topology are
     // intentionally ignored.
-    const splitResult = builder.Shape();
+    const splitResult = storeCurvesOnPlanes(builder.Shape());
     const pieces: TopoDS_Solid[] =
       splitResult.ShapeType() === oc.TopAbs_ShapeEnum.TopAbs_SOLID
         ? [oc.TopoDS.Solid(splitResult)]
@@ -518,11 +543,14 @@ export function cutShapeWithPlane(
     );
     const halfSpace = r(halfSpaceBuilder.Solid());
 
-    // The two-shape constructor runs the boolean.
-    const builder = r(new oc.BRepAlgoAPI_Cut(shape, halfSpace));
+    const builder = r(new oc.BRepAlgoAPI_Cut());
+    builder.SetArguments(r(makeNCollection_List_TopoDS_Shape([shape])));
+    builder.SetTools(r(makeNCollection_List_TopoDS_Shape([halfSpace])));
+    builder.SetNonDestructive(NON_DESTRUCTIVE);
+    builder.Build();
     if (builder.HasErrors()) throw new Error("Could not cut shape with plane");
 
-    const cutResult = builder.Shape();
+    const cutResult = storeCurvesOnPlanes(builder.Shape());
     const solids: TopoDS_Solid[] =
       cutResult.ShapeType() === oc.TopAbs_ShapeEnum.TopAbs_SOLID
         ? [oc.TopoDS.Solid(cutResult)]
@@ -554,13 +582,17 @@ export function shellShape(
   const oc = getOC();
   const r = ocScope();
   try {
+    // The builder raises the tolerances of the shape it is given.
+    const shape = unwrapShape(shapeInput);
+    const input = r(makePrivateCopy(shape));
     const facesToRemove = r(new oc.NCollection_List_TopoDS_Shape());
 
-    for (const face of faces) appendShape(facesToRemove, unwrapShape(face));
+    for (const face of faces)
+      appendShape(facesToRemove, input.counterpart(unwrapShape(face)));
 
     const builder = r(new oc.BRepOffsetAPI_MakeThickSolid());
     builder.MakeThickSolidByJoin(
-      unwrapShape(shapeInput),
+      input.counterpart(shape),
       facesToRemove,
       -thickness,
       tolerance,
@@ -571,7 +603,7 @@ export function shellShape(
       false
     );
 
-    return builder.Shape();
+    return input.restoreOriginals(builder.Shape());
   } finally {
     r.dispose();
   }

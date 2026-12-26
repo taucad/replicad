@@ -1,4 +1,4 @@
-import { WrappingObj } from "./register.js";
+import { ocScope, WrappingObj } from "./register.js";
 import {
   Vector,
   Point,
@@ -42,6 +42,7 @@ import {
   pointOnFace,
   type FaceUVBounds,
 } from "./shapeFunctions/faceGeometry.js";
+import { cleanupShape } from "./shapeFunctions/cleanup.js";
 import {
   cutAllShapes,
   cutShape,
@@ -80,6 +81,7 @@ import {
 import { _libraryMade, _plainCopy } from "./libraryObjects";
 import { downcast, iterTopo, shapeType } from "./shapeFunctions/topology.js";
 import { makeCaster } from "./shapeFunctions/casting.js";
+import { makePrivateCopy } from "./shapeFunctions/privateCopy.js";
 
 import type {
   TopoDS_Face,
@@ -303,16 +305,9 @@ export class Shape<Type extends TopoDS_Shape> extends WrappingObj<Type> {
    * Simplifies the shape by removing unnecessary edges and faces
    */
   simplify(): this {
-    const oc = getOC();
-    const shapeUpgrader = new oc.ShapeUpgrade_UnifySameDomain(
-      this.wrapped,
-      true,
-      true,
-      false
+    const newShape = cast(
+      cleanupShape(this.wrapped, { concatBSplines: false })
     );
-    shapeUpgrader.Build();
-    const newShape = cast(shapeUpgrader.Shape());
-    shapeUpgrader.delete();
 
     if (this.constructor !== newShape.constructor)
       throw new Error("unexpected types mismatch");
@@ -667,13 +662,18 @@ export class Wire extends _1DShape<TopoDS_Wire> {
       tangent: this.oc.GeomAbs_JoinType.GeomAbs_Tangent,
     };
 
-    const offsetter = new this.oc.BRepOffsetAPI_MakeOffset(
-      this.wrapped,
-      kinds[kind],
-      false
-    );
+    const r = ocScope();
     let newShape: AnyShape;
     try {
+      // The builder raises the tolerances of the wire it is given.
+      const input = r(makePrivateCopy(this.wrapped));
+      const offsetter = r(
+        new this.oc.BRepOffsetAPI_MakeOffset(
+          input.counterpart(this.wrapped),
+          kinds[kind],
+          false
+        )
+      );
       offsetter.Perform(offset, 0);
       const raw = offsetter.Shape();
       try {
@@ -684,7 +684,7 @@ export class Wire extends _1DShape<TopoDS_Wire> {
         throw error;
       }
     } finally {
-      offsetter.delete();
+      r.dispose();
     }
     this.delete();
     if (!(newShape instanceof Wire)) {

@@ -14,6 +14,7 @@ import { makeLine, makeHelix, assembleWire, makeVertex } from "./shapeHelpers";
 import { ocScope, type OcScope } from "./register";
 import { Direction, Vector, makeAx1, Point } from "./geom";
 import { DEG2RAD } from "./constants";
+import { makePrivateCopy } from "./shapeFunctions/privateCopy";
 import type {
   Law_Function,
   Law_Linear,
@@ -340,13 +341,15 @@ export const loft = (
     if (startPoint) {
       loftBuilder.AddVertex(r(makeVertex(startPoint)).wrapped);
     }
-    wires.forEach((w) => loftBuilder.AddWire(w.wrapped));
+    // The builder raises the tolerances of the wires it is given.
+    const profiles = r(makePrivateCopy(...wires.map((w) => w.wrapped)));
+    wires.forEach((w) => loftBuilder.AddWire(profiles.counterpart(w.wrapped)));
     if (endPoint) {
       loftBuilder.AddVertex(r(makeVertex(endPoint)).wrapped);
     }
 
     loftBuilder.Build();
-    const shape = cast(loftBuilder.Shape());
+    const shape = cast(profiles.restoreOriginals(loftBuilder.Shape()));
 
     if (!isShape3D(shape)) {
       shape.delete();
