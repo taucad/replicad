@@ -197,7 +197,7 @@ const runBooleanBatch = (
       if (!result.IsDone() || result.HasErrors()) {
         throw new Error(result.Errors() || `Could not ${operation} shapes`);
       }
-      return storeCurvesOnPlanes(result.Shape());
+      return result.Shape();
     } finally {
       result.delete();
     }
@@ -241,7 +241,7 @@ const runBuilderBoolean = (
     configureGlue(builder, optimisation);
     builder.Build();
     if (simplify) builder.SimplifyResult(true, true, 1e-3);
-    return storeCurvesOnPlanes(builder.Shape());
+    return builder.Shape();
   } finally {
     r.dispose();
   }
@@ -269,13 +269,13 @@ const runBoolean = (
   const result = batch
     ? runBooleanBatch(batch, operation, [shape], tools, options)
     : runBuilderBoolean(operation, shape, tools, options);
-  if (!checked) return result;
+  if (!checked) return storeCurvesOnPlanes(result);
   try {
-    // The options of OpenCascade's cleanup of a boolean.
-    return cleanupShape(result, {
-      concatBSplines: true,
-      angularTolerance: 1e-3,
-    });
+    // The options of OpenCascade's cleanup of a boolean. A plane it merges is a
+    // new one, so the curves are stored after it.
+    return storeCurvesOnPlanes(
+      cleanupShape(result, { concatBSplines: true, angularTolerance: 1e-3 })
+    );
   } finally {
     result.delete();
   }
@@ -375,7 +375,9 @@ export function intersectAllShapes(
   const checked =
     (options.simplify ?? true) && [shape, ...tools].some(hasFragileFaces);
   if (batch && !checked)
-    return runBooleanBatch(batch, "common", [shape], tools, options);
+    return storeCurvesOnPlanes(
+      runBooleanBatch(batch, "common", [shape], tools, options)
+    );
 
   let result = intersectShapes(shape, tools[0], options);
   for (const tool of tools.slice(1)) {

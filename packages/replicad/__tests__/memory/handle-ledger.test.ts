@@ -347,6 +347,37 @@ const ledgerCases: Record<string, () => void> = {
     const raw = ring.cut(hole, { simplify: false });
     del(raw.simplify(), ring.cut(hole), raw, hole, ring, moved, section);
   },
+  // The cleanup is tried again, or left out, when it throws.
+  ...Object.fromEntries(
+    [
+      { at: "the first cleanup", fails: [1] },
+      { at: "every cleanup", fails: [1, 2] },
+    ].map(({ at, fails }) => [
+      `shape.fuse of a ring when ${at} throws`,
+      () => {
+        const circle = r.drawCircle(7);
+        const moved = circle.translate(53, 0);
+        const ring = moved.sketchOnPlane("XZ").revolve();
+        const bar = r
+          .makeCylinder(4.5, 53, [0, 0, 0], [1, 0, 0])
+          .rotate(10, [0, 0, 0], [0, 0, 1]);
+        const { prototype } = getOC().ShapeUpgrade_UnifySameDomain;
+        const build = prototype.Build;
+        let calls = 0;
+        prototype.Build = function (this: typeof prototype) {
+          calls += 1;
+          if (fails.includes(calls)) throw new Error("injected failure");
+          build.call(this);
+        };
+        try {
+          del(ring.fuse(bar));
+        } finally {
+          prototype.Build = build;
+        }
+        del(bar, ring, moved, circle);
+      },
+    ])
+  ),
   "shape.fuse/cut/intersect(simplify: false)": () => {
     const b = box();
     const c = r.makeCylinder(3, 20);

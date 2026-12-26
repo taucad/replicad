@@ -4,7 +4,9 @@
  */
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import {
+  deserializeShape,
   drawCircle,
+  getOC,
   drawPointsInterpolation,
   makeBox,
   makeCylinder,
@@ -142,11 +144,7 @@ test("simplify keeps a hole in a sphere made of pieces", () => {
       .rotate(60, [0, 0, 0], [0, 0, 1])
       .rotate(40, [0, 0, 0], [1, 0, 0]);
   const hole = () =>
-    makeCylinder(2, 30, [0, 0, 0], [1, 0, 0]).rotate(
-      -40,
-      [0, 0, 0],
-      [0, 0, 1]
-    );
+    makeCylinder(2, 30, [0, 0, 0], [1, 0, 0]).rotate(-40, [0, 0, 0], [0, 0, 1]);
   const raw = () =>
     makeSphere(20)
       .cut(half(), RAW)
@@ -154,3 +152,164 @@ test("simplify keeps a hole in a sphere made of pieces", () => {
       .cut(hole(), RAW);
   expectSame(raw().simplify(), raw());
 });
+
+/** A spline section, `scale` times that of `splineRing`. */
+const scaledSplineRing = (scale: number) =>
+  splineRing().scale(scale, [0, 0, 0]) as Shape3D;
+
+const inTwoHalves = (shape: () => Shape3D, angle = 37) => {
+  const half = () =>
+    makeBox([0, -300, -300], [300, 300, 300]).rotate(
+      angle,
+      [0, 0, 0],
+      [0, 0, 1]
+    );
+  return shape().cut(half(), RAW).fuse(shape().intersect(half(), RAW), RAW);
+};
+
+/** A block in two halves with a ball in its side. */
+const blockWithBall = (operation: "fuse" | "cut", options = {}) => {
+  const [angle, radius, center] =
+    operation === "fuse"
+      ? ([171.5, 4.6, [1.1, -13, 4.5]] as const)
+      : ([8.8, 3.1, [1.1, -13, -1.1]] as const);
+  const block = inTwoHalves(
+    () => makeBox([-15, -15, -10], [15, 15, 10]),
+    angle
+  );
+  const ball = makeSphere(radius).translate(...center);
+  return block[operation](ball, options);
+};
+
+const plate = () =>
+  makeBox([-20, -15, 0], [20, 15, 10]).cut(
+    makeCylinder(3, 20, [8, 0, -5]),
+    RAW
+  );
+
+const keptFaces = (input: Shape3D, result: Shape3D) =>
+  input.faces.filter((face) => result.faces.some((other) => other.isSame(face)))
+    .length;
+
+const forcingFailures = <Result>(count: number, run: () => Result): Result => {
+  const { prototype } = getOC().ShapeUpgrade_UnifySameDomain;
+  const build = prototype.Build;
+  let calls = 0;
+  prototype.Build = function (this: typeof prototype) {
+    calls += 1;
+    if (calls <= count) throw new Error("injected cleanup failure");
+    build.call(this);
+  };
+  try {
+    return run();
+  } finally {
+    prototype.Build = build;
+    expect(calls).toBeGreaterThanOrEqual(count);
+  }
+};
+
+describe("the result keeps the parts of its input that the cleanup left", () => {
+  test.each([
+    { name: "a spline ring", other: () => splineRing() },
+    {
+      name: "a ring that loses a hole",
+      other: () => ring().fuse(bar(10), RAW),
+    },
+    { name: "a sphere", other: () => inTwoHalves(() => makeSphere(4)) },
+    {
+      name: "a ball that OpenCascade loses",
+      other: () => blockWithBall("fuse", RAW),
+    },
+  ])("beside $name", ({ other }) => {
+    const input = plate();
+    const rim = input.faces
+      .find((face) => face.geomType === "CYLINDRE")!
+      .edges.filter((edge) => edge.geomType === "CIRCLE");
+    const result = input.fuse(other().translate(0, 0, 80));
+    expect(keptFaces(input, result)).toBe(7);
+    const faces = result.faces.length;
+    expect(result.fillet(0.5, (e) => e.inList(rim)).faces.length).toBe(
+      faces + 2
+    );
+    expect(keptFaces(result, result.simplify())).toBe(faces);
+  });
+});
+
+test("the planes a checked cleanup merges have the curves of their edges", () => {
+  const right = makeBox([20, -15, 0], [40, 15, 10]).fuse(
+    makeSphere(2).translate(30, 0, 10)
+  );
+  // Read back, so that storing a missing curve changes no other shape.
+  const result = deserializeShape(plate().fuse(right).serialize()) as Shape3D;
+  const oc = getOC();
+  const text = (shape: { wrapped: unknown }) =>
+    oc.BRepToolsWrapper.Write(shape.wrapped as never);
+  const planes = result.faces.filter((face) => face.geomType === "PLANE");
+  expect(planes.length).toBe(6);
+  const missing = planes.flatMap((face) =>
+    face.edges.filter((edge) => {
+      const before = text(edge);
+      oc.BRepLib.BuildPCurveForEdgeOnPlane(edge.wrapped, face.wrapped);
+      return text(edge) !== before;
+    })
+  );
+  expect(missing.length).toBe(0);
+});
+
+/** Rings with a bar that OpenCascade loses, or with a hole. */
+const smallAndLarge = {
+  round: () => {
+    const scaled = (scale: number) => (shape: Shape3D) =>
+      shape.scale(scale, [0, 0, 0]) as Shape3D;
+    return {
+      small: scaled(0.01)(ring().fuse(bar(10), RAW)),
+      large: scaled(10)(inTwoHalves(ring)).translate(0, 0, 200),
+    };
+  },
+  spline: () => ({
+    small: inTwoHalves(() => scaledSplineRing(0.12)).cut(
+      makeSphere(0.144).translate(-1.86, 0.36, 0.3),
+      RAW
+    ),
+    large: inTwoHalves(() => scaledSplineRing(4)).translate(0, 0, 150),
+  }),
+};
+
+test.each(["round", "spline"] as const)(
+  "a small %s ring beside a large one is not lost",
+  (kind) => {
+    const { small, large } = smallAndLarge[kind]();
+    const expected = measureVolume(small);
+    const volumes = small
+      .fuse(large)
+      .solids.map((solid) => Math.abs(measureVolume(solid)));
+    expect(volumes.length).toBe(2);
+    expect(Math.min(...volumes) / expected).toBeCloseTo(1, 4);
+  }
+);
+
+test("a ring that comes out right is merged beside one that does not", () => {
+  const good = () => ring().fuse(bar(0), RAW).translate(0, 0, 100);
+  const bad = () => ring().fuse(bar(10), RAW);
+  const alone = [good().simplify(), bad().simplify()];
+  expect(count(alone[0], "TORUS")).toBe(1);
+  expect(count(alone[1], "TORUS")).toBe(2);
+  const raw = good().fuse(bad(), RAW);
+  expect(count(raw.simplify(), "TORUS")).toBe(3);
+  expectSame(raw.simplify(), raw);
+});
+
+test.each([1, 2])("%i cleanups that fail do not fail a boolean", (times) => {
+  const raw = ring().fuse(bar(10), RAW);
+  expectSame(
+    forcingFailures(times, () => ring().fuse(bar(10))),
+    raw
+  );
+});
+
+test.each(["fuse", "cut"] as const)(
+  "a ball in planes that are merged is not turned inside out, %s",
+  (operation) => {
+    expectSame(blockWithBall(operation), blockWithBall(operation, RAW));
+  }
+);

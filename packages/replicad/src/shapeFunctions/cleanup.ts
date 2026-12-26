@@ -1,8 +1,15 @@
-import type { TopoDS_Face, TopoDS_Shape } from "replicad-opencascadejs";
+import type {
+  BRepAdaptor_Surface,
+  TopoDS_Edge,
+  TopoDS_Face,
+  TopoDS_Shape,
+} from "replicad-opencascadejs";
 
 import { HASH_CODE_MAX } from "../constants.js";
+import type { SimplePoint } from "../geom.js";
 import { getOC } from "../oclib.js";
 import { ocScope, type OcScope } from "../register.js";
+import { makePrivateCopy } from "./privateCopy.js";
 import { downcast, iterTopo } from "./topology.js";
 
 export interface CleanupOptions {
@@ -12,31 +19,76 @@ export interface CleanupOptions {
   angularTolerance?: number;
 }
 
+const pointAt = (
+  surface: BRepAdaptor_Surface,
+  u: number,
+  v: number
+): SimplePoint => {
+  const point = surface.EvalD0(u, v);
+  try {
+    return [point.X(), point.Y(), point.Z()];
+  } finally {
+    point.delete();
+  }
+};
+
+/** The center of a ring or a sphere, its largest and its smallest radius. */
+const placeOfRound = (surface: BRepAdaptor_Surface): number[] => {
+  const outer = pointAt(surface, 0, 0);
+  const inner = pointAt(surface, 0, Math.PI);
+  const opposite = [
+    pointAt(surface, Math.PI, 0),
+    pointAt(surface, Math.PI, Math.PI),
+  ];
+  const center = outer.map(
+    (x, i) => (x + inner[i] + opposite[0][i] + opposite[1][i]) / 4
+  );
+  const radius = (point: SimplePoint) =>
+    Math.hypot(...point.map((x, i) => x - center[i]));
+  return [...center, radius(outer), radius(inner)];
+};
+
+/** Two points: the cleanup merges only faces of one and the same spline. */
+const placeOfSpline = (surface: BRepAdaptor_Surface): number[] => {
+  const at = (part: number) => {
+    const [u, v] = [surface.FirstUParameter(), surface.FirstVParameter()];
+    return pointAt(
+      surface,
+      u + part * (surface.LastUParameter() - u),
+      v + part * (surface.LastVParameter() - v)
+    );
+  };
+  return [...at(0.34), ...at(0.77)];
+};
+
+type FragileKind = "round" | "spline";
+
 /**
- * The surface type of a face that the cleanup can lose, `undefined` for other
- * faces.
+ * The kind of surface of a face when the cleanup can lose it, `undefined` for
+ * other faces.
  *
  * `ShapeUpgrade_UnifySameDomain` builds the outline of a merged face from the
  * edges that remain. On a surface that closes on itself in both directions (a
  * ring), when no edge crosses its seam, only the holes remain and OpenCascade
  * takes a hole for the outline: the ring is gone. On a sphere it can drop a
- * hole. A cylinder or a cone always keeps its two ends and is not affected.
+ * hole, or take the other side of an outline whose edges it joined. A cylinder
+ * or a cone always keeps its two ends and is not affected.
  */
-const fragileSurfaceType = (face: TopoDS_Face): unknown => {
+const fragileKind = (face: TopoDS_Face): FragileKind | undefined => {
   const oc = getOC();
   const types = oc.GeomAbs_SurfaceType;
   const surface = new oc.BRepAdaptor_Surface(face, false);
   try {
     const type = surface.GetType();
     if (type === types.GeomAbs_Torus || type === types.GeomAbs_Sphere)
-      return type;
+      return "round";
     if (
       (type === types.GeomAbs_SurfaceOfRevolution ||
         type === types.GeomAbs_BSplineSurface) &&
       surface.IsUClosed() &&
       surface.IsVClosed()
     )
-      return type;
+      return "spline";
     return undefined;
   } finally {
     surface.delete();
@@ -47,7 +99,7 @@ const fragileSurfaceType = (face: TopoDS_Face): unknown => {
 export const hasFragileFaces = (shape: TopoDS_Shape): boolean => {
   for (const face of iterTopo(shape, "face")) {
     try {
-      if (fragileSurfaceType(face) !== undefined) return true;
+      if (fragileKind(face)) return true;
     } finally {
       face.delete();
     }
@@ -55,54 +107,147 @@ export const hasFragileFaces = (shape: TopoDS_Shape): boolean => {
   return false;
 };
 
-const isSplineRing = (type: unknown): boolean => {
-  const types = getOC().GeomAbs_SurfaceType;
-  return type !== types.GeomAbs_Torus && type !== types.GeomAbs_Sphere;
-};
-
 interface FragileFace {
   face: TopoDS_Face;
-  type: unknown;
-  /** The same face of a copy that no cleanup has touched, to measure. */
-  untouched: TopoDS_Face;
+  kind: FragileKind;
 }
 
-/** The fragile faces of a shape; the scope owns them. */
+/** The faces of a shape that can be lost; the scope owns them. */
 const fragileFaces = (shape: TopoDS_Shape, r: OcScope): FragileFace[] => {
   const faces: FragileFace[] = [];
   for (const face of iterTopo(shape, "face")) {
     r(face);
-    const type = fragileSurfaceType(face);
-    if (type !== undefined) faces.push({ face, type, untouched: face });
+    const kind = fragileKind(face);
+    if (kind) faces.push({ face, kind });
   }
   return faces;
 };
 
+/** A surface, by numbers that are equal for faces the cleanup may merge. */
+interface Surface {
+  kind: FragileKind;
+  place: readonly number[];
+}
+
+const surfaceOf = ({ face, kind }: FragileFace): Surface => {
+  const surface = new (getOC().BRepAdaptor_Surface)(face, false);
+  try {
+    const read = kind === "round" ? placeOfRound : placeOfSpline;
+    return { kind, place: read(surface) };
+  } finally {
+    surface.delete();
+  }
+};
+
+const isSameSurface = (a: Surface, b: Surface): boolean =>
+  a.kind === b.kind &&
+  a.place.every((x, i) => Math.abs(x - b.place[i]) <= 1e-6);
+
+interface SurfaceFaces extends Surface {
+  faces: FragileFace[];
+}
+
+/** The faces of each surface. */
+const bySurface = (faces: readonly FragileFace[]): SurfaceFaces[] => {
+  const groups: SurfaceFaces[] = [];
+  for (const face of faces) {
+    const surface = surfaceOf(face);
+    const group = groups.find((other) => isSameSurface(other, surface));
+    if (group) group.faces.push(face);
+    else groups.push({ ...surface, faces: [face] });
+  }
+  return groups;
+};
+
+const hashOf = (shape: TopoDS_Shape): number =>
+  getOC().ReplicadShapeHasher.HashCode(shape, HASH_CODE_MAX);
+
+/** An edge at one of its ends: the point, and the direction it leaves in. */
+interface EdgeEnd {
+  point: SimplePoint;
+  direction: SimplePoint;
+}
+
+const endsOf = (edge: TopoDS_Edge, r: OcScope): EdgeEnd[] => {
+  const oc = getOC();
+  const curve = r(new oc.BRepAdaptor_Curve(edge));
+  const point = r(new oc.gp_Pnt());
+  const tangent = r(new oc.gp_Vec());
+  return [1, -1].flatMap((sign) => {
+    const parameter =
+      sign === 1 ? curve.FirstParameter() : curve.LastParameter();
+    curve.D1(parameter, point, tangent);
+    const [x, y, z] = [tangent.X(), tangent.Y(), tangent.Z()];
+    const length = sign * Math.hypot(x, y, z);
+    // The edge at a pole of a sphere is a point.
+    if (Math.abs(length) < 1e-9) return [];
+    return {
+      point: [point.X(), point.Y(), point.Z()],
+      direction: [x / length, y / length, z / length],
+    };
+  });
+};
+
+/** Whether one edge goes on where the other ends, so that they may be joined. */
+const isContinued = (a: EdgeEnd, b: EdgeEnd): boolean =>
+  Math.hypot(...a.point.map((x, i) => x - b.point[i])) < 1e-3 &&
+  a.direction.reduce((sum, x, i) => sum + x * b.direction[i], 0) < -0.999;
+
+/**
+ * Whether the cleanup may change one of these faces: merge two of one surface
+ * that share an edge, or join two edges of an outline.
+ */
+const canChange = (faces: readonly FragileFace[]): boolean => {
+  const r = ocScope();
+  try {
+    const seen = new Map<number, FragileFace>();
+    return faces.some((item) => {
+      const edges = new Map<number, TopoDS_Edge>();
+      for (const edge of iterTopo(item.face, "edge"))
+        edges.set(hashOf(r(edge)), edge);
+      for (const hash of edges.keys()) {
+        const other = seen.get(hash);
+        if (other && isSameSurface(surfaceOf(other), surfaceOf(item)))
+          return true;
+        seen.set(hash, item);
+      }
+      const ends = Array.from(edges.values(), (edge) => endsOf(edge, r));
+      return ends.some((mine, i) =>
+        ends
+          .slice(i + 1)
+          .some((others) =>
+            mine.some((a) => others.some((b) => isContinued(a, b)))
+          )
+      );
+    });
+  } finally {
+    r.dispose();
+  }
+};
+
 /** The faces that are not among `others`. */
 const facesNotIn = (
-  faces: FragileFace[],
-  others: FragileFace[]
+  faces: readonly FragileFace[],
+  others: readonly FragileFace[]
 ): FragileFace[] => {
-  const hash = ({ face }: FragileFace): number =>
-    getOC().ReplicadShapeHasher.HashCode(face, HASH_CODE_MAX);
   const known = new Map<number, FragileFace[]>();
   for (const other of others) {
-    const key = hash(other);
+    const key = hashOf(other.face);
     known.set(key, [...(known.get(key) ?? []), other]);
   }
   return faces.filter(
-    (item) =>
-      !known.get(hash(item))?.some((other) => other.face.IsSame(item.face))
+    ({ face }) =>
+      !known.get(hashOf(face))?.some((other) => other.face.IsSame(face))
   );
 };
 
-const areaOf = (faces: FragileFace[]): number => {
+const areaOf = (faces: readonly FragileFace[]): number => {
   const oc = getOC();
   const r = ocScope();
   try {
-    return faces.reduce((area, { untouched }) => {
+    return faces.reduce((area, { face }) => {
       const properties = r(new oc.GProp_GProps());
-      oc.BRepGProp.SurfaceProperties(untouched, properties, 1e-5, false);
+      oc.BRepGProp.SurfaceProperties(face, properties, 1e-5, false);
       return area + properties.Mass();
     }, 0);
   } finally {
@@ -111,32 +256,29 @@ const areaOf = (faces: FragileFace[]): number => {
 };
 
 /**
- * Whether the cleanup changed the area on a type of surface, which a correct
- * merge never does. Only the faces it rebuilt are measured. OpenCascade
- * measures a torus or a sphere to about 1e-8 of its area, however it is
- * divided, and a surface with spline curves to 1e-4.
+ * Whether the cleanup changed the area of a surface, which a correct merge
+ * never does.
+ *
+ * Each surface is compared on its own, so that the size of one does not hide
+ * the loss of another, and only the faces that were rebuilt are measured.
+ * OpenCascade measures a torus or a sphere to about 1e-8 of its area, however
+ * it is divided, and a surface with spline curves to 1e-4.
  */
-const lostArea = (before: FragileFace[], result: TopoDS_Shape): boolean => {
-  const r = ocScope();
-  try {
-    const after = fragileFaces(result, r);
-    const removed = facesNotIn(before, after);
-    const added = facesNotIn(after, before);
-    return [...new Set(removed.map(({ type }) => type))].some((type) => {
-      const isSameType = (item: FragileFace) => item.type === type;
-      const area = areaOf(removed.filter(isSameType));
-      const change = Math.abs(areaOf(added.filter(isSameType)) - area);
-      return change > (isSplineRing(type) ? 1e-3 : 1e-6) * Math.abs(area);
-    });
-  } finally {
-    r.dispose();
-  }
+const isLost = (
+  { faces, ...surface }: SurfaceFaces,
+  after: readonly SurfaceFaces[]
+): boolean => {
+  const same = after.filter((other) => isSameSurface(surface, other));
+  const facesAfter = same.flatMap((other) => other.faces);
+  const area = areaOf(facesNotIn(faces, facesAfter));
+  const change = Math.abs(areaOf(facesNotIn(facesAfter, faces)) - area);
+  return change > (surface.kind === "spline" ? 1e-3 : 1e-6) * Math.abs(area);
 };
 
 const unify = (
   shape: TopoDS_Shape,
   { concatBSplines, angularTolerance }: CleanupOptions,
-  facesToKeep: FragileFace[]
+  facesToKeep: readonly TopoDS_Face[]
 ): TopoDS_Shape => {
   const oc = getOC();
   const r = ocScope();
@@ -147,7 +289,7 @@ const unify = (
     if (angularTolerance !== undefined)
       unifier.SetAngularTolerance(angularTolerance);
     // Faces are not merged across an edge that is kept.
-    for (const { face } of facesToKeep)
+    for (const face of facesToKeep)
       for (const edge of iterTopo(face, "edge")) unifier.KeepShape(r(edge));
     unifier.Build();
     return unifier.Shape();
@@ -156,40 +298,38 @@ const unify = (
   }
 };
 
-/** The `ReplicadBinaryBrep` binding of Tau's native OpenCascade build. */
-interface BinaryBrepApi {
-  Write(
-    shape: TopoDS_Shape,
-    withTriangles: boolean,
-    withNormals: boolean
-  ): { delete(): void };
-  Read(data: { delete(): void }): TopoDS_Shape;
-}
-
 /**
- * A copy that shares nothing with the shape. OpenCascade's own format keeps
- * which faces lie on one surface, and faces with splines merge only then.
+ * `unify` on a copy, with the parts it left alone taken from the shape.
+ *
+ * OpenCascade writes to the shape it cleans, whatever its options say. It turns
+ * a spline ring inside out, and now and then damages a round ring or a sphere,
+ * and with them every shape that shares their edges, such as the input of a
+ * boolean.
  */
-const deepCopy = (shape: TopoDS_Shape): TopoDS_Shape => {
-  const oc = getOC();
-  const binary = (oc as { ReplicadBinaryBrep?: BinaryBrepApi })
-    .ReplicadBinaryBrep;
-  if (!binary)
-    return oc.BRepToolsWrapper.Read(oc.BRepToolsWrapper.Write(shape));
-  const data = binary.Write(shape, false, false);
+const unifyCopy = (
+  shape: TopoDS_Shape,
+  options: CleanupOptions,
+  facesToKeep: readonly TopoDS_Face[]
+): TopoDS_Shape => {
+  const r = ocScope();
   try {
-    return binary.Read(data);
+    const input = r(makePrivateCopy(shape));
+    const faces = facesToKeep.map((face) => input.counterpart(face));
+    return input.restoreOriginals(
+      unify(input.counterpart(shape), options, faces)
+    );
   } finally {
-    data.delete();
+    r.dispose();
   }
 };
 
 /**
  * Merges the faces and edges of a shape that lie on the same surface or curve.
  *
- * When OpenCascade loses a part of the surface on the way, only the faces of
- * the other kinds are merged; if that loses it too, nothing is. The result is
- * always a new handle.
+ * When OpenCascade loses a part of a surface on the way, the faces of that
+ * surface stay as they are and the others are merged. If that does not help,
+ * or OpenCascade fails, no such surface is merged, and at last nothing is. The
+ * result is always a new handle.
  */
 export function cleanupShape(
   shape: TopoDS_Shape,
@@ -197,34 +337,35 @@ export function cleanupShape(
 ): TopoDS_Shape {
   const r = ocScope();
   try {
+    // Most models with round corners have no face that can change, and a copy of
+    // the shape takes longer than its cleanup.
     const fragile = fragileFaces(shape, r);
-    if (!fragile.length) return unify(shape, options, []);
+    if (!fragile.some(({ kind }) => kind === "spline") && !canChange(fragile))
+      return unify(shape, options, []);
 
-    // OpenCascade writes to the shape it cleans, whatever its options say. It
-    // turns a spline ring inside out, and with it the shapes that share its
-    // edges, such as the input of a boolean: give it a copy. A sphere it only
-    // damages now and then, and never such an input: keep a copy to go back to,
-    // so that the faces it leaves alone need no measuring.
-    const { GeomAbs_Torus } = getOC().GeomAbs_SurfaceType;
-    const hasSplineRing = fragile.some(({ type }) => isSplineRing(type));
-    const isAtRisk = fragile.some(({ type }) => type !== GeomAbs_Torus);
-    const spare = isAtRisk ? r(deepCopy(shape)) : shape;
-    if (isAtRisk)
-      fragileFaces(spare, r).forEach(({ face }, index) => {
-        fragile[index].untouched = face;
-      });
-
-    const input = hasSplineRing ? r(deepCopy(shape)) : shape;
-    const merged = r(unify(input, options, []));
-    if (!lostArea(fragile, merged)) return r.keep(merged);
-
-    const secondInput = isAtRisk ? r(deepCopy(spare)) : shape;
-    const partlyMerged = r(
-      unify(secondInput, options, fragileFaces(secondInput, r))
-    );
-    if (!lostArea(fragile, partlyMerged)) return r.keep(partlyMerged);
-
-    return downcast(spare);
+    const surfaces = bySurface(fragile);
+    let kept: SurfaceFaces[] = [];
+    for (;;) {
+      let lost = surfaces;
+      try {
+        const facesToKeep = kept.flatMap(({ faces }) => faces);
+        const result = r(
+          unifyCopy(
+            shape,
+            options,
+            facesToKeep.map(({ face }) => face)
+          )
+        );
+        const after = bySurface(fragileFaces(result, r));
+        lost = surfaces.filter((surface) => isLost(surface, after));
+        if (!lost.length) return r.keep(result);
+      } catch (error) {
+        // A trap leaves OpenCascade's memory in an unknown state.
+        if (error instanceof WebAssembly.RuntimeError) throw error;
+      }
+      if (kept.length === surfaces.length) return downcast(shape);
+      kept = kept.length ? surfaces : lost;
+    }
   } finally {
     r.dispose();
   }
