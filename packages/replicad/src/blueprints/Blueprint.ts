@@ -268,9 +268,9 @@ export default class Blueprint implements DrawingInterface {
       const input = gc(makePrivateCopy(shape.wrapped));
       const maker = gc(
         new oc.BRepFeat_MakeDPrism(
-          input.shape,
+          input.counterpart(shape.wrapped),
           hole.wrapped,
-          input.counterpart("face", foundFace.wrapped),
+          input.counterpart(foundFace.wrapped),
           draftAngle * DEG2RAD,
           0,
           false
@@ -281,7 +281,7 @@ export default class Blueprint implements DrawingInterface {
       } else {
         maker.PerformThruAll();
       }
-      return cast(maker.Shape());
+      return cast(input.restoreOriginals(maker.Shape()));
     } finally {
       gc.dispose();
     }

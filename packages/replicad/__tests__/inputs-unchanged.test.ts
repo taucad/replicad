@@ -10,10 +10,17 @@ import {
   drawCircle,
   drawRectangle,
   getOC,
+  loft,
   makeBaseBox,
+  makeCylinder,
+  makeFace,
+  makeSphere,
+  makeVertex,
   measureArea,
   measureVolume,
+  sketchCircle,
   type Shape3D,
+  type Wire,
 } from "../src/index";
 import { iterTopo } from "../src/shapeFunctions/index";
 
@@ -27,7 +34,7 @@ const plate = (width: number) => prism(width, 44.5, 0, 23.3);
 const boss = () => prism(7.4, 12.6, 23.3, 8.5).translate(-10.7, 1.6, 0);
 
 /** Every tolerance of a shape, in explorer order. */
-const tolerances = (shape: Shape3D): number[] => {
+const tolerances = (shape: Shape3D | Wire): number[] => {
   const oc = getOC();
   return (["face", "edge", "vertex"] as const).flatMap((kind) =>
     Array.from(iterTopo(shape.wrapped, kind), (item) => {
@@ -113,11 +120,135 @@ describe("operations leave their inputs as they were", () => {
       run();
       expect(inputs.map(tolerances)).toEqual(before);
       // A boolean stores the curves of planar edges on the edges it shares with
-      // its input. That is a cache: it changes no result.
+      // its input, so that no later algorithm has to compute them again.
       if (!booleans.has(name))
         expect(inputs.map((input) => input.serialize())).toEqual(text);
     });
   }
+});
+
+describe("building from the wires of a shape leaves their tolerances as they were", () => {
+  const solid = () =>
+    makeBaseBox(20, 10, 8)
+      .fuse(makeCylinder(4.9999, 16, [3, 0, -2]))
+      .cut(makeSphere(3).translate(-5, 0, 8)) as Shape3D;
+
+  const operations: Record<string, (wire: Wire) => { delete(): void }> = {
+    makeFace: (wire) => makeFace(wire),
+    loft: (wire) =>
+      loft([wire, sketchCircle(1, { plane: "XY", origin: 40 }).wire]),
+    offset2D: (wire) => wire.clone().offset2D(0.2),
+  };
+
+  for (const [name, run] of Object.entries(operations))
+    test(name, () => {
+      let built = 0;
+      for (const face of solid().faces) {
+        const wire = face.outerWire();
+        const before = tolerances(wire);
+        try {
+          run(wire).delete();
+          built += 1;
+        } catch {
+          // Not every outline is planar or can be offset.
+        }
+        expect(tolerances(wire)).toEqual(before);
+      }
+      expect(built).toBeGreaterThan(3);
+    });
+
+  test("a face keeps the edges of its wire", () => {
+    const wire = sketchCircle(5).wire;
+    const [edge] = wire.edges;
+    expect(makeFace(wire).edges[0].isSame(edge)).toBe(true);
+  });
+});
+
+describe("a result keeps the parts of its input that the operation left alone", () => {
+  const plateWithHoles = () =>
+    makeBaseBox(40, 30, 10)
+      .cut(makeCylinder(3, 20, [8, 0, -5]))
+      .cut(makeCylinder(3, 20, [-8, 0, -5])) as Shape3D;
+  const holesOf = (shape: Shape3D) =>
+    shape.faces.filter((face) => face.geomType === "CYLINDRE");
+  const roundCorners = (shape: Shape3D) =>
+    shape.fillet(1, (e) => e.inDirection("Z").ofLength(10));
+
+  const operations: Record<string, [number, (shape: Shape3D) => Shape3D]> = {
+    fillet: [2, (s) => s.fillet(1, (e) => e.inDirection("Z"))],
+    chamfer: [1, (s) => s.chamfer(1, (e) => e.inPlane("XY", 10))],
+    shell: [7, (s) => s.shell(-1, (f) => f.inPlane("XY", 10))],
+    punchHole: [
+      6,
+      (s) => drawCircle(1).punchHole(s, (f) => f.inPlane("XY", 0)) as Shape3D,
+    ],
+  };
+
+  for (const [name, [count, run]] of Object.entries(operations))
+    test(name, () => {
+      const shape = plateWithHoles();
+      const { faces } = run(shape);
+      const kept = shape.faces.filter((face) =>
+        faces.some((other) => other.isSame(face))
+      );
+      expect(kept.length).toBe(count);
+    });
+
+  test("faces and edges found before a fillet can be used after it", () => {
+    const shape = plateWithHoles();
+    const holes = holesOf(shape);
+    const rims = holes.flatMap((hole) =>
+      hole.edges.filter(
+        (edge) => edge.geomType === "CIRCLE" && edge.startPoint.z > 9
+      )
+    );
+    const rounded = roundCorners(shape);
+    expect(rounded.shell(-1, (f) => f.inList(holes)).faces.length).toBe(40);
+    expect(rounded.chamfer(0.5, (e) => e.inList(rims)).faces.length).toBe(14);
+  });
+
+  test("on a shape that was meshed", () => {
+    const shape = plateWithHoles();
+    shape.mesh({ tolerance: 0.1, angularTolerance: 0.3 });
+    const { faces } = roundCorners(shape);
+    for (const hole of holesOf(shape))
+      expect(faces.some((face) => face.isSame(hole))).toBe(true);
+  });
+
+  test("on a shape that was moved and turned", () => {
+    const shape = plateWithHoles().rotate(30).translate(3, 4, 5) as Shape3D;
+    const { faces } = roundCorners(shape);
+    for (const hole of holesOf(shape))
+      expect(faces.some((face) => face.isSame(hole))).toBe(true);
+  });
+});
+
+test("a shape the bindings cannot copy with its geometry still is left alone", () => {
+  // A vertex inside an edge, as a file may hold: its place cannot be copied.
+  const oc = getOC();
+  const shape = makeBaseBox(20, 14, 8).fuse(makeCylinder(3, 14)) as Shape3D;
+  const edge = shape.edges.find(
+    (e) => e.geomType === "CIRCLE" && e.startPoint.z > 13
+  )!;
+  const inner = makeVertex(edge.pointAt(0.5)).wrapped;
+  inner.Orientation(oc.TopAbs_Orientation.TopAbs_INTERNAL);
+  edge.wrapped.Free(true);
+  new oc.TopoDS_Builder().Add(edge.wrapped, inner);
+
+  const volume = 20 * 14 * 8 + 9 * Math.PI * 6;
+  const text = shape.serialize();
+  const rounded = shape.fillet(1, (e) => e.inDirection("Z"));
+  expect(measureVolume(rounded)).toBeCloseTo(
+    volume - 8 * (4 - Math.PI),
+    6
+  );
+  // The edges at the top are those at the bottom, moved.
+  const top = shape.fillet(1, (e) => e.inPlane("XY", 8).inDirection("X"));
+  expect(measureVolume(top)).toBeCloseTo(
+    volume - 2 * 20 * (1 - Math.PI / 4),
+    6
+  );
+  expect(shape.serialize()).toBe(text);
 });
 
 test("a kept shape gives what a new one gives, whatever was built from it before", () => {

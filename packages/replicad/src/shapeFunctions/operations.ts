@@ -591,15 +591,16 @@ export function shellShape(
   const r = ocScope();
   try {
     // The builder raises the tolerances of the shape it is given.
-    const input = r(makePrivateCopy(unwrapShape(shapeInput)));
+    const shape = unwrapShape(shapeInput);
+    const input = r(makePrivateCopy(shape));
     const facesToRemove = r(new oc.NCollection_List_TopoDS_Shape());
 
     for (const face of faces)
-      appendShape(facesToRemove, input.counterpart("face", unwrapShape(face)));
+      appendShape(facesToRemove, input.counterpart(unwrapShape(face)));
 
     const builder = r(new oc.BRepOffsetAPI_MakeThickSolid());
     builder.MakeThickSolidByJoin(
-      input.shape,
+      input.counterpart(shape),
       facesToRemove,
       -thickness,
       tolerance,
@@ -610,7 +611,7 @@ export function shellShape(
       false
     );
 
-    return builder.Shape();
+    return input.restoreOriginals(builder.Shape());
   } finally {
     r.dispose();
   }
