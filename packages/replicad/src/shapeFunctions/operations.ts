@@ -18,6 +18,7 @@ import {
 import { makePlane } from "../geomHelpers.js";
 import { getOC } from "../oclib.js";
 import { ocScope } from "../register.js";
+import { makePrivateCopy } from "./privateCopy.js";
 import { unwrapShape, type ShapeInput } from "./shapeInput.js";
 import { iterTopo } from "./topology.js";
 
@@ -141,6 +142,36 @@ const makeNCollection_List_TopoDS_Shape = (shapes: readonly TopoDS_Shape[]): NCo
   return list;
 };
 
+/**
+ * Booleans leave their inputs as they were: by default OpenCascade raises the
+ * tolerances of the input in place, and with them those of every shape that
+ * shares a part of it (a `clone()`, an earlier result), so that a later
+ * operation on such a shape gives another result.
+ */
+const NON_DESTRUCTIVE = true;
+
+/**
+ * Stores, on each edge of a planar face, its curve in that plane.
+ *
+ * A boolean that may write to its input does this itself; one that may not
+ * leaves every later algorithm to compute these curves on each access, which
+ * makes a fillet on a plate with 100 holes five times slower. An edge shared
+ * with the input gets the curve too: it is the value OpenCascade would compute.
+ */
+const storeCurvesOnPlanes = <Result extends TopoDS_Shape>(
+  shape: Result
+): Result => {
+  const oc = getOC();
+  for (const face of iterTopo(shape, "face")) {
+    for (const edge of iterTopo(face, "edge")) {
+      oc.BRepLib.BuildPCurveForEdgeOnPlane(edge, face);
+      edge.delete();
+    }
+    face.delete();
+  }
+  return shape;
+};
+
 const runBooleanBatch = (
   batch: BooleanBatchApi,
   operation: BooleanOperation,
@@ -156,16 +187,16 @@ const runBooleanBatch = (
     const glue = glueOption(optimisation);
     const result =
       operation === "fuse"
-        ? batch.Fuse(allShapesList, false, glue, simplify, 1e-3, 0)
+        ? batch.Fuse(allShapesList, NON_DESTRUCTIVE, glue, simplify, 1e-3, 0)
         : operation === "cut"
-        ? batch.Cut(argumentsList, toolsList, false, glue, simplify, 1e-3, 0)
-        : batch.Common(allShapesList, false, glue, simplify, 1e-3, 0);
+        ? batch.Cut(argumentsList, toolsList, NON_DESTRUCTIVE, glue, simplify, 1e-3, 0)
+        : batch.Common(allShapesList, NON_DESTRUCTIVE, glue, simplify, 1e-3, 0);
 
     try {
       if (!result.IsDone() || result.HasErrors()) {
         throw new Error(result.Errors() || `Could not ${operation} shapes`);
       }
-      return result.Shape();
+      return storeCurvesOnPlanes(result.Shape());
     } finally {
       result.delete();
     }
@@ -205,10 +236,11 @@ const runBuilderBoolean = (
 
     builder.SetArguments(argumentsList);
     builder.SetTools(toolsList);
+    builder.SetNonDestructive(NON_DESTRUCTIVE);
     configureGlue(builder, optimisation);
     builder.Build();
     if (simplify) builder.SimplifyResult(true, true, 1e-3);
-    return builder.Shape();
+    return storeCurvesOnPlanes(builder.Shape());
   } finally {
     r.dispose();
   }
@@ -412,13 +444,14 @@ export function splitShape(
     const builder = r(new oc.BRepAlgoAPI_Splitter());
     builder.SetArguments(argumentsList);
     builder.SetTools(toolsList);
+    builder.SetNonDestructive(NON_DESTRUCTIVE);
     builder.Build();
     if (builder.HasErrors()) throw new Error("Could not split shape with plane");
 
     // Splitter.Shape() contains the split arguments but not the tools. We only
     // expose solid results; section edges, faces, shells, and other topology are
     // intentionally ignored.
-    const splitResult = builder.Shape();
+    const splitResult = storeCurvesOnPlanes(builder.Shape());
     const pieces: TopoDS_Solid[] =
       splitResult.ShapeType() === oc.TopAbs_ShapeEnum.TopAbs_SOLID
         ? [oc.TopoDS.Solid(splitResult)]
@@ -518,11 +551,14 @@ export function cutShapeWithPlane(
     );
     const halfSpace = r(halfSpaceBuilder.Solid());
 
-    // The two-shape constructor runs the boolean.
-    const builder = r(new oc.BRepAlgoAPI_Cut(shape, halfSpace));
+    const builder = r(new oc.BRepAlgoAPI_Cut());
+    builder.SetArguments(r(makeNCollection_List_TopoDS_Shape([shape])));
+    builder.SetTools(r(makeNCollection_List_TopoDS_Shape([halfSpace])));
+    builder.SetNonDestructive(NON_DESTRUCTIVE);
+    builder.Build();
     if (builder.HasErrors()) throw new Error("Could not cut shape with plane");
 
-    const cutResult = builder.Shape();
+    const cutResult = storeCurvesOnPlanes(builder.Shape());
     const solids: TopoDS_Solid[] =
       cutResult.ShapeType() === oc.TopAbs_ShapeEnum.TopAbs_SOLID
         ? [oc.TopoDS.Solid(cutResult)]
@@ -554,13 +590,17 @@ export function shellShape(
   const oc = getOC();
   const r = ocScope();
   try {
+    // The builder raises the tolerances of the shape it is given.
+    const shape = unwrapShape(shapeInput);
+    const input = r(makePrivateCopy(shape));
     const facesToRemove = r(new oc.NCollection_List_TopoDS_Shape());
 
-    for (const face of faces) appendShape(facesToRemove, unwrapShape(face));
+    for (const face of faces)
+      appendShape(facesToRemove, input.counterpart(unwrapShape(face)));
 
     const builder = r(new oc.BRepOffsetAPI_MakeThickSolid());
     builder.MakeThickSolidByJoin(
-      unwrapShape(shapeInput),
+      input.counterpart(shape),
       facesToRemove,
       -thickness,
       tolerance,
@@ -571,7 +611,7 @@ export function shellShape(
       false
     );
 
-    return builder.Shape();
+    return input.restoreOriginals(builder.Shape());
   } finally {
     r.dispose();
   }
