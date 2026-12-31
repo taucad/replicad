@@ -16,6 +16,7 @@ import {
   makeCompound,
   makeCylinder,
   makeFace,
+  makeLine,
   makeSphere,
   makeVertex,
   measureArea,
@@ -311,6 +312,48 @@ describe("every part of a compound is in the result", () => {
     );
     // The wall of the hole is in two halves.
     expect(result.faces.length).toBe(12 + 2 + 1);
+  });
+
+  /** A box with an edge inside it, and that edge. */
+  const boxWithInnerEdge = () => {
+    const oc = getOC();
+    const solid = box(0);
+    const edge = makeLine([-2, 0, 1], [2, 0, 1]).wrapped;
+    edge.Orientation(oc.TopAbs_Orientation.TopAbs_INTERNAL);
+    solid.wrapped.Free(true);
+    new oc.TopoDS_Builder().Add(solid.wrapped, edge);
+    return { solid, edge };
+  };
+  const countLooseEdges = ({ wrapped }: AnyShape): number => {
+    const oc = getOC();
+    let count = 0;
+    const explorer = new oc.TopExp_Explorer(
+      wrapped,
+      oc.TopAbs_ShapeEnum.TopAbs_EDGE,
+      oc.TopAbs_ShapeEnum.TopAbs_WIRE
+    );
+    for (; explorer.More(); explorer.Next()) count += 1;
+    return count;
+  };
+
+  test("an edge inside a solid is there once, after punchHole", () => {
+    const { solid } = boxWithInnerEdge();
+    const result = drawCircle(1).punchHole(solid, (f) => f.inPlane("XY", 6));
+    // The hole goes through its middle and leaves two ends.
+    expect(countLooseEdges(result)).toBe(2);
+  });
+
+  test("an edge inside a solid and beside it is there twice", () => {
+    const oc = getOC();
+    const { solid, edge } = boxWithInnerEdge();
+    const compound = new oc.TopoDS_Compound();
+    const builder = new oc.TopoDS_Builder();
+    builder.MakeCompound(compound);
+    for (const part of [solid.wrapped, edge]) builder.Add(compound, part);
+    const result = drawCircle(0.5)
+      .translate(3, 2)
+      .punchHole(cast(compound), (f) => f.inPlane("XY", 6));
+    expect(countLooseEdges(result)).toBe(2);
   });
 
   test("solids that form one CompSolid stay one", () => {

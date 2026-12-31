@@ -243,6 +243,24 @@ const copyShapes = (
     }
   }
 
+  const partsOf = (
+    whole: TopoDS_Shape,
+    [find, avoid]: readonly [ShapeEnumName, ShapeEnumName],
+    count = Infinity
+  ): TopoDS_Shape[] => {
+    const parts: TopoDS_Shape[] = [];
+    const explorer = r(
+      new oc.TopExp_Explorer(
+        whole,
+        oc.TopAbs_ShapeEnum[find],
+        oc.TopAbs_ShapeEnum[avoid]
+      )
+    );
+    for (; parts.length < count && explorer.More(); explorer.Next())
+      parts.push(r(explorer.Current()));
+    return parts;
+  };
+
   const childrenOf = (bare: TopoDS_Shape): TopoDS_Shape[] => {
     const children: TopoDS_Shape[] = [];
     const kind = topologyKind(bare)!;
@@ -250,18 +268,26 @@ const copyShapes = (
     // A compound inside a compound counts as one child, but is not found as
     // one: its parts are.
     const count = kind === "compound" ? Infinity : bare.NbChildren();
-    for (const [find, avoid] of CHILDREN[kind]) {
+    for (const step of CHILDREN[kind]) {
       if (children.length >= count) break;
-      const explorer = new oc.TopExp_Explorer(
-        bare,
-        oc.TopAbs_ShapeEnum[find],
-        oc.TopAbs_ShapeEnum[avoid]
-      );
-      while (children.length < count && explorer.More()) {
-        children.push(r(explorer.Current()));
-        explorer.Next();
+      if (!children.length) {
+        children.push(...partsOf(bare, step, count));
+        continue;
       }
-      explorer.delete();
+      // An explorer avoids one kind only, so what it finds may be inside a
+      // child of another kind, such as a vertex inside a face.
+      const found = partsOf(bare, step);
+      if (!found.length) continue;
+      const avoided = oc.TopAbs_ShapeEnum[step[1]];
+      const inside = children
+        .filter((child) => child.ShapeType() !== avoided)
+        .flatMap((child) => partsOf(child, step));
+      // Taken out one for one: the same part may be a child as well.
+      for (const part of found) {
+        const i = inside.findIndex((other) => other.IsEqual(part));
+        if (i < 0) children.push(part);
+        else inside.splice(i, 1);
+      }
     }
     return children;
   };
@@ -269,7 +295,8 @@ const copyShapes = (
   let flags: typeof FLAG_SETS[number] = FLAG_SETS[0];
   /**
    * A new `TShape` with the geometry of `bare` and other children. Those that
-   * are originals stay as they are: `Add` clears a flag that a shell leaves on.
+   * are originals stay as they are: `Add` clears a flag that a shell or a
+   * boolean may leave on, and the copy would no longer compare equal.
    */
   const rebuilt = (
     bare: TopoDS_Shape,
