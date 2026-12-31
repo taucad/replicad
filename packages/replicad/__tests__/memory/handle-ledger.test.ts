@@ -46,6 +46,38 @@ const planarLimit = (size: number, z: number): [any, () => void] => {
   return [face, () => del(face, sketch, drawing)];
 };
 
+/**
+ * Makes some calls of a native method throw, counted from 1. A proxy, because
+ * the bindings read their table of overloads from the method itself.
+ */
+const failCalls = (
+  prototype: any,
+  name: string,
+  failing: readonly number[]
+): { readonly thrown: number; undo(): void } => {
+  const native = prototype[name];
+  let calls = 0;
+  let thrown = 0;
+  prototype[name] = new Proxy(native, {
+    apply(target, self, args) {
+      calls += 1;
+      if (failing.includes(calls)) {
+        thrown += 1;
+        throw new Error("injected failure");
+      }
+      return Reflect.apply(target, self, args);
+    },
+  });
+  return {
+    get thrown() {
+      return thrown;
+    },
+    undo() {
+      prototype[name] = native;
+    },
+  };
+};
+
 /** Operations, each deleting everything it was given. */
 const ledgerCases: Record<string, () => void> = {
   makeBaseBox: () => del(box()),
@@ -378,18 +410,13 @@ const ledgerCases: Record<string, () => void> = {
           .makeCylinder(4.5, 53, [0, 0, 0], [1, 0, 0])
           .rotate(10, [0, 0, 0], [0, 0, 1]);
         const { prototype } = getOC().ShapeUpgrade_UnifySameDomain;
-        const build = prototype.Build;
-        let calls = 0;
-        prototype.Build = function (this: typeof prototype) {
-          calls += 1;
-          if (fails.includes(calls)) throw new Error("injected failure");
-          build.call(this);
-        };
+        const failure = failCalls(prototype, "Build", fails);
         try {
           del(ring.fuse(bar));
         } finally {
-          prototype.Build = build;
+          failure.undo();
         }
+        expect(failure.thrown).toBe(fails.length);
         del(bar, ring, moved, circle);
       },
     ])
@@ -553,27 +580,22 @@ const throwCases: Record<string, () => void> = {
     }
     del(s, b);
   },
-  // Each call of the copy that can fail, in turn.
+  // While it copies the box (34 calls), and while it puts the originals back.
   ...Object.fromEntries(
-    [1, 20, 60].map((at) => [
+    [1, 20, 40].map((at) => [
       `shape.fillet when call ${at} of its private copy throws`,
       () => {
         const b = box();
         const { prototype } = getOC().TopoDS_Shape;
-        const emptyCopied = prototype.EmptyCopied;
-        let calls = 0;
-        prototype.EmptyCopied = function (this: typeof prototype) {
-          calls += 1;
-          if (calls === at) throw new Error("injected failure");
-          return emptyCopied.call(this);
-        };
+        const failure = failCalls(prototype, "EmptyCopied", [at]);
         try {
-          b.fillet(1, (e: any) => e.inDirection("Z"));
-        } catch {
-          // expected
+          expect(() => b.fillet(1, (e: any) => e.inDirection("Z"))).toThrow(
+            "injected failure"
+          );
         } finally {
-          prototype.EmptyCopied = emptyCopied;
+          failure.undo();
         }
+        expect(failure.thrown).toBe(1);
         del(b);
       },
     ])
