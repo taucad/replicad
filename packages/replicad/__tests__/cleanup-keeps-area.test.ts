@@ -5,6 +5,7 @@
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import {
   deserializeShape,
+  draw,
   drawCircle,
   getOC,
   drawPointsInterpolation,
@@ -52,6 +53,18 @@ const splineRing = () =>
     .translate(20, 0)
     .sketchOnPlane("XZ")
     .revolve() as Shape3D;
+
+/** A surface of revolution from axis to axis: closed one way, with two poles. */
+const revolvedHalfEllipse = () =>
+  draw([0, -5])
+    .halfEllipseTo([0, 5], 9, true)
+    .close()
+    .sketchOnPlane("XZ")
+    .revolve() as Shape3D;
+
+/** A post through the rim of `revolvedHalfEllipse`; its seam is at 0 degrees. */
+const rimPost = (angle: number) =>
+  makeCylinder(1.5, 40, [7.6, 0, -20]).rotate(angle, [0, 0, 0], [0, 0, 1]);
 
 const count = (shape: Shape3D, type: string) =>
   shape.faces.filter((face) => face.geomType === type).length;
@@ -112,6 +125,33 @@ describe.each([
     expect(count(result, "TORUS")).toBe(1);
   });
 
+  test.each(["fuse", "cut"] as const)(
+    "%s with a body in two halves that has a pole at each end",
+    (operation) => {
+      const input = inTwoHalves(revolvedHalfEllipse(), 0);
+      const raw = input[operation](rimPost(-5), RAW);
+      expectSame(input[operation](rimPost(-5)), raw);
+      expectSame(raw.simplify(), raw);
+      expectSame(input, revolvedHalfEllipse());
+    }
+  );
+
+  test.each([
+    { name: "one body", make: () => inTwoHalves(revolvedHalfEllipse(), 0) },
+    // OpenCascade moves the start of the merged surface.
+    { name: "two bodies", make: () => inTwoHalves(revolvedHalfEllipse, 0) },
+  ])(
+    "halves of $name with poles that merge correctly are merged",
+    ({ make }) => {
+      const raw = make().cut(rimPost(100), RAW);
+      const result = make().cut(rimPost(100));
+      expectSame(result, raw);
+      expect(count(result, "REVOLUTION_SURFACE")).toBeLessThan(
+        count(raw, "REVOLUTION_SURFACE")
+      );
+    }
+  );
+
   test("a ring with a spline section, and the ring it was made from", () => {
     const hole = () => makeSphere(1.2).translate(-15.5, 3, 2.5);
     const input = splineRing();
@@ -158,14 +198,16 @@ test("simplify keeps a hole in a sphere made of pieces", () => {
 const scaledSplineRing = (scale: number) =>
   splineRing().scale(scale, [0, 0, 0]) as Shape3D;
 
-const inTwoHalves = (shape: () => Shape3D, angle = 37) => {
+/** Halves of one body share its seam; a function makes a body for each half. */
+const inTwoHalves = (shape: Shape3D | (() => Shape3D), angle = 37) => {
+  const make = () => (typeof shape === "function" ? shape() : shape);
   const half = () =>
     makeBox([0, -300, -300], [300, 300, 300]).rotate(
       angle,
       [0, 0, 0],
       [0, 0, 1]
     );
-  return shape().cut(half(), RAW).fuse(shape().intersect(half(), RAW), RAW);
+  return make().cut(half(), RAW).fuse(make().intersect(half(), RAW), RAW);
 };
 
 /** A block in two halves with a ball in its side. */

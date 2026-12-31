@@ -50,29 +50,66 @@ const placeOfRound = (surface: BRepAdaptor_Surface): number[] => {
 
 /** Two points: the cleanup merges only faces of one and the same spline. */
 const placeOfSpline = (surface: BRepAdaptor_Surface): number[] => {
-  const at = (part: number) => {
-    const [u, v] = [surface.FirstUParameter(), surface.FirstVParameter()];
-    return pointAt(
-      surface,
-      u + part * (surface.LastUParameter() - u),
-      v + part * (surface.LastVParameter() - v)
-    );
-  };
+  // The cleanup can move the start of a periodic surface.
+  const [uStart, uLength] = surface.IsUPeriodic()
+    ? [0, surface.UPeriod()]
+    : [
+        surface.FirstUParameter(),
+        surface.LastUParameter() - surface.FirstUParameter(),
+      ];
+  const [vStart, vLength] = surface.IsVPeriodic()
+    ? [0, surface.VPeriod()]
+    : [
+        surface.FirstVParameter(),
+        surface.LastVParameter() - surface.FirstVParameter(),
+      ];
+  const at = (part: number) =>
+    pointAt(surface, uStart + part * uLength, vStart + part * vLength);
   return [...at(0.34), ...at(0.77)];
 };
 
-type FragileKind = "round" | "spline";
+/**
+ * Whether both ends of a surface, in U or in V, are points, as the poles of an
+ * ellipsoid are.
+ */
+const hasTwoPoles = (
+  surface: BRepAdaptor_Surface,
+  direction: "u" | "v"
+): boolean => {
+  const u = [surface.FirstUParameter(), surface.LastUParameter()];
+  const v = [surface.FirstVParameter(), surface.LastVParameter()];
+  // An extruded curve, for example, has no ends.
+  if ([...u, ...v].some((parameter) => Math.abs(parameter) > 1e50))
+    return false;
+  const [ends, [first, last]] = direction === "u" ? [u, v] : [v, u];
+  return ends.every((end) => {
+    const [point, ...others] = [0, 0.23, 0.5].map((part) => {
+      const along = first + part * (last - first);
+      return direction === "u"
+        ? pointAt(surface, end, along)
+        : pointAt(surface, along, end);
+    });
+    return others.every(
+      (other) => Math.hypot(...other.map((x, i) => x - point[i])) < 1e-6
+    );
+  });
+};
+
+type FragileKind = "round" | "ring" | "poles";
 
 /**
  * The kind of surface of a face when the cleanup can lose it, `undefined` for
  * other faces.
  *
  * `ShapeUpgrade_UnifySameDomain` builds the outline of a merged face from the
- * edges that remain. On a surface that closes on itself in both directions (a
- * ring), when no edge crosses its seam, only the holes remain and OpenCascade
- * takes a hole for the outline: the ring is gone. On a sphere it can drop a
- * hole, or take the other side of an outline whose edges it joined. A cylinder
- * or a cone always keeps its two ends and is not affected.
+ * edges that remain. On a surface without a free end, when no edge crosses its
+ * seam, only the holes remain and OpenCascade takes a hole for the outline: the
+ * surface is gone. Such a surface closes on itself in both directions (a ring),
+ * or in one while both ends of the other are points (a sphere, a revolved half
+ * ellipse, an offset of one). On a sphere OpenCascade can also drop a hole, or
+ * take the other side of an outline whose edges it joined. Where one end is an
+ * edge, as on a cylinder, a cone, a dome or an extrusion, that edge remains and
+ * the outline is right.
  */
 const fragileKind = (face: TopoDS_Face): FragileKind | undefined => {
   const oc = getOC();
@@ -83,12 +120,16 @@ const fragileKind = (face: TopoDS_Face): FragileKind | undefined => {
     if (type === types.GeomAbs_Torus || type === types.GeomAbs_Sphere)
       return "round";
     if (
-      (type === types.GeomAbs_SurfaceOfRevolution ||
-        type === types.GeomAbs_BSplineSurface) &&
-      surface.IsUClosed() &&
-      surface.IsVClosed()
+      type === types.GeomAbs_Plane ||
+      type === types.GeomAbs_Cylinder ||
+      type === types.GeomAbs_Cone ||
+      type === types.GeomAbs_SurfaceOfExtrusion
     )
-      return "spline";
+      return undefined;
+    const [u, v] = [surface.IsUClosed(), surface.IsVClosed()];
+    if (u && v) return "ring";
+    if ((u && hasTwoPoles(surface, "v")) || (v && hasTwoPoles(surface, "u")))
+      return "poles";
     return undefined;
   } finally {
     surface.delete();
@@ -272,7 +313,7 @@ const isLost = (
   const facesAfter = same.flatMap((other) => other.faces);
   const area = areaOf(facesNotIn(faces, facesAfter));
   const change = Math.abs(areaOf(facesNotIn(facesAfter, faces)) - area);
-  return change > (surface.kind === "spline" ? 1e-3 : 1e-6) * Math.abs(area);
+  return change > (surface.kind === "round" ? 1e-6 : 1e-3) * Math.abs(area);
 };
 
 const unify = (
@@ -341,7 +382,7 @@ export function cleanupShape(
     // Most models with round corners have no face that can change, and a copy of
     // the shape takes longer than its cleanup.
     const fragile = fragileFaces(shape, r);
-    if (!fragile.some(({ kind }) => kind === "spline") && !canChange(fragile))
+    if (!fragile.some(({ kind }) => kind === "ring") && !canChange(fragile))
       return unify(shape, options, []);
 
     const surfaces = bySurface(fragile);
