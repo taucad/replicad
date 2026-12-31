@@ -1,6 +1,6 @@
 {
   "name": "@taulabs/replicad",
-  "version": "1.2.1-taulabs.4",
+  "version": "1.2.1-taulabs.5",
   "description": "The library to build browser based 3D models with code (Tau fork)",
   "keywords": [
     "cad",

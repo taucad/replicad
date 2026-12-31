@@ -22,6 +22,7 @@ import {
 } from "./geom";
 import { getOC } from "./oclib.js";
 import { ocScope, WrappingObj } from "./register.js";
+import { makePrivateCopy } from "./shapeFunctions/privateCopy.js";
 import zip from "./utils/zip";
 import type {
   GeomAPI_PointsToBSpline,
@@ -352,18 +353,27 @@ const buildWire = (
 
 export const makeFace = (wire: Wire, holes?: Wire[]): Face => {
   const oc = getOC();
-  const faceBuilder = new oc.BRepBuilderAPI_MakeFace(wire.wrapped, false);
-  holes?.forEach((hole) => {
-    faceBuilder.Add(hole.wrapped);
-  });
-  if (!faceBuilder.IsDone()) {
-    faceBuilder.delete();
-    throw new Error("Failed to build the face. Your wire might be non planar.");
+  const r = ocScope();
+  try {
+    // The builder raises the tolerances of the wires it is given.
+    const input = r(
+      makePrivateCopy(wire.wrapped, ...(holes ?? []).map((h) => h.wrapped))
+    );
+    const faceBuilder = r(
+      new oc.BRepBuilderAPI_MakeFace(input.counterpart(wire.wrapped), false)
+    );
+    holes?.forEach((hole) => {
+      faceBuilder.Add(input.counterpart(hole.wrapped));
+    });
+    if (!faceBuilder.IsDone()) {
+      throw new Error(
+        "Failed to build the face. Your wire might be non planar."
+      );
+    }
+    return new Face(input.restoreOriginals(faceBuilder.Face()));
+  } finally {
+    r.dispose();
   }
-  const face = faceBuilder.Face();
-  faceBuilder.delete();
-
-  return new Face(face);
 };
 
 export const makeNewFaceWithinFace = (originFace: Face, wire: Wire) => {

@@ -19,6 +19,9 @@ import {
   type HandleLedger,
 } from "../support/handleLedger";
 
+// Each case runs five times: a boolean on a ring can pass 5 s on a busy machine.
+vi.setConfig({ testTimeout: 30_000 });
+
 const WARM_UP = 2;
 const ITERATIONS = 3;
 
@@ -41,6 +44,38 @@ const planarLimit = (size: number, z: number): [any, () => void] => {
   const sketch = drawing.sketchOnPlane("XY", z);
   const face = sketch.face();
   return [face, () => del(face, sketch, drawing)];
+};
+
+/**
+ * Makes some calls of a native method throw, counted from 1. A proxy, because
+ * the bindings read their table of overloads from the method itself.
+ */
+const failCalls = (
+  prototype: any,
+  name: string,
+  failing: readonly number[]
+): { readonly thrown: number; undo(): void } => {
+  const native = prototype[name];
+  let calls = 0;
+  let thrown = 0;
+  prototype[name] = new Proxy(native, {
+    apply(target, self, args) {
+      calls += 1;
+      if (failing.includes(calls)) {
+        thrown += 1;
+        throw new Error("injected failure");
+      }
+      return Reflect.apply(target, self, args);
+    },
+  });
+  return {
+    get thrown() {
+      return thrown;
+    },
+    undo() {
+      prototype[name] = native;
+    },
+  };
 };
 
 /** Operations, each deleting everything it was given. */
@@ -311,6 +346,81 @@ const ledgerCases: Record<string, () => void> = {
   },
   // Upstream 1.2: boolean options, shape finders, extrudeUntil, named revolve
   // axes and the 2D boolean fixes.
+  // Shapes that the cleanup checks, and that OpenCascade's own cleanup breaks.
+  "shape.fuse/simplify of a ring": () => {
+    const circle = r.drawCircle(7);
+    const moved = circle.translate(53, 0);
+    const ring = moved.sketchOnPlane("XZ").revolve();
+    const bar = r
+      .makeCylinder(4.5, 53, [0, 0, 0], [1, 0, 0])
+      .rotate(10, [0, 0, 0], [0, 0, 1]);
+    const raw = ring.fuse(bar, { simplify: false });
+    del(raw.simplify(), ring.fuse(bar));
+    del(raw, bar, ring, moved, circle);
+  },
+  "shape.cut/simplify of a sphere": () => {
+    const s = r.makeSphere(5);
+    const c = r.makeCylinder(1, 20);
+    const raw = s.cut(c, { simplify: false });
+    del(raw.simplify(), s.cut(c), raw, s, c);
+  },
+  "shape.cut/simplify of a spline ring": () => {
+    const points = [
+      [6, 0],
+      [0.6, 4.8],
+      [-6, 0.6],
+      [0, -4.2],
+      [6, 0],
+    ];
+    const section = r.drawPointsInterpolation(points, {}, { closeShape: true });
+    const moved = section.translate(20, 0);
+    const ring = moved.sketchOnPlane("XZ").revolve();
+    const hole = r.makeSphere(1.2).translate(-15.5, 3, 2.5);
+    const raw = ring.cut(hole, { simplify: false });
+    del(raw.simplify(), ring.cut(hole), raw, hole, ring, moved, section);
+  },
+  // A shell leaves marks on its result, so that the copy needs a second look.
+  "shape.fillet of a shelled box": () => {
+    const b = box();
+    const s = b.shell(-1, (f: any) => f.inPlane("XY", 10));
+    del(
+      s.fillet(0.3, (e: any) => e.inPlane("XY", 0)),
+      s,
+      b
+    );
+  },
+  "drawing.punchHole of a shelled box": () => {
+    const b = box();
+    const s = b.shell(-1, (f: any) => f.inPlane("XY", 10));
+    const circle = r.drawCircle(1);
+    del(circle.punchHole(s, (f: any) => f.inPlane("XY", 0)), circle, s, b);
+  },
+  // The cleanup is tried again, or left out, when it throws.
+  ...Object.fromEntries(
+    [
+      { at: "the first cleanup", fails: [1] },
+      { at: "every cleanup", fails: [1, 2] },
+    ].map(({ at, fails }) => [
+      `shape.fuse of a ring when ${at} throws`,
+      () => {
+        const circle = r.drawCircle(7);
+        const moved = circle.translate(53, 0);
+        const ring = moved.sketchOnPlane("XZ").revolve();
+        const bar = r
+          .makeCylinder(4.5, 53, [0, 0, 0], [1, 0, 0])
+          .rotate(10, [0, 0, 0], [0, 0, 1]);
+        const { prototype } = getOC().ShapeUpgrade_UnifySameDomain;
+        const failure = failCalls(prototype, "Build", fails);
+        try {
+          del(ring.fuse(bar));
+        } finally {
+          failure.undo();
+        }
+        expect(failure.thrown).toBe(fails.length);
+        del(bar, ring, moved, circle);
+      },
+    ])
+  ),
   "shape.fuse/cut/intersect(simplify: false)": () => {
     const b = box();
     const c = r.makeCylinder(3, 20);
@@ -450,6 +560,81 @@ const throwCases: Record<string, () => void> = {
       // expected
     }
     del(wire, sketch, drawing);
+  },
+  "shape.fillet that fails": () => {
+    const b = box();
+    try {
+      b.fillet(50);
+    } catch {
+      // expected
+    }
+    del(b);
+  },
+  "shape.fillet of a shelled box that fails": () => {
+    const b = box();
+    const s = b.shell(-1, (f: any) => f.inPlane("XY", 10));
+    try {
+      s.fillet(50);
+    } catch {
+      // expected
+    }
+    del(s, b);
+  },
+  // While it copies the box (34 calls), and while it puts the originals back.
+  ...Object.fromEntries(
+    [1, 20, 40].map((at) => [
+      `shape.fillet when call ${at} of its private copy throws`,
+      () => {
+        const b = box();
+        const { prototype } = getOC().TopoDS_Shape;
+        const failure = failCalls(prototype, "EmptyCopied", [at]);
+        try {
+          expect(() => b.fillet(1, (e: any) => e.inDirection("Z"))).toThrow(
+            "injected failure"
+          );
+        } finally {
+          failure.undo();
+        }
+        expect(failure.thrown).toBe(1);
+        del(b);
+      },
+    ])
+  ),
+  "shape.chamfer that selects nothing": () => {
+    const b = box();
+    try {
+      b.chamfer(1, (e: any) => e.inPlane("XY", 99));
+    } catch {
+      // expected
+    }
+    del(b);
+  },
+  "makeFace of a wire that is not planar": () => {
+    const points = [
+      [0, 0, 0],
+      [10, 0, 0],
+      [10, 10, 5],
+      [0, 10, 0],
+    ];
+    const edges = points.map((p, i) => r.makeLine(p, points[(i + 1) % 4]));
+    const wire = r.assembleWire(edges);
+    try {
+      r.makeFace(wire);
+    } catch {
+      // expected
+    }
+    del(wire, edges);
+  },
+  "loft of an open and a closed wire": () => {
+    const sketch = r.sketchCircle(5);
+    const edge = r.makeLine([0, 0, 10], [5, 0, 10]);
+    const open = r.assembleWire([edge]);
+    try {
+      r.loft([sketch.wire, open]);
+    } catch {
+      // expected
+    }
+    del(sketch, open, edge);
   },
   "Finder.find({ unique }) that fails": () => {
     const b = box();
