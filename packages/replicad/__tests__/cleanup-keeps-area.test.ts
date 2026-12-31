@@ -234,20 +234,26 @@ const keptFaces = (input: Shape3D, result: Shape3D) =>
   input.faces.filter((face) => result.faces.some((other) => other.isSame(face)))
     .length;
 
+/** The first `count` cleanups throw; the one after two failures is not made. */
 const forcingFailures = <Result>(count: number, run: () => Result): Result => {
   const { prototype } = getOC().ShapeUpgrade_UnifySameDomain;
   const build = prototype.Build;
   let calls = 0;
-  prototype.Build = function (this: typeof prototype) {
-    calls += 1;
-    if (calls <= count) throw new Error("injected cleanup failure");
-    build.call(this);
-  };
+  let completed = 0;
+  // A proxy keeps the table of overloads that the binding reads from `Build`.
+  prototype.Build = new Proxy(build, {
+    apply(target, self, args) {
+      calls += 1;
+      if (calls <= count) throw new Error("injected cleanup failure");
+      Reflect.apply(target, self, args);
+      completed += 1;
+    },
+  });
   try {
     return run();
   } finally {
     prototype.Build = build;
-    expect(calls).toBeGreaterThanOrEqual(count);
+    expect({ calls, completed }).toEqual({ calls: 2, completed: 2 - count });
   }
 };
 
