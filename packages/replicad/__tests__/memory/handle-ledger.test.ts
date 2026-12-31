@@ -348,15 +348,20 @@ const ledgerCases: Record<string, () => void> = {
     del(raw.simplify(), ring.cut(hole), raw, hole, ring, moved, section);
   },
   // A shell leaves marks on its result, so that the copy needs a second look.
-  "shape.fillet/punchHole of a shelled box": () => {
+  "shape.fillet of a shelled box": () => {
+    const b = box();
+    const s = b.shell(-1, (f: any) => f.inPlane("XY", 10));
+    del(
+      s.fillet(0.3, (e: any) => e.inPlane("XY", 0)),
+      s,
+      b
+    );
+  },
+  "drawing.punchHole of a shelled box": () => {
     const b = box();
     const s = b.shell(-1, (f: any) => f.inPlane("XY", 10));
     const circle = r.drawCircle(1);
-    del(
-      s.fillet(0.3, (e: any) => e.inPlane("XY", 0)),
-      circle.punchHole(s, (f: any) => f.inPlane("XY", 0))
-    );
-    del(circle, s, b);
+    del(circle.punchHole(s, (f: any) => f.inPlane("XY", 0)), circle, s, b);
   },
   // The cleanup is tried again, or left out, when it throws.
   ...Object.fromEntries(
